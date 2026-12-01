@@ -53,6 +53,8 @@ class Rig(Model):
     gripper: list[str] = []  # finger joints that slide; none means the rig has no gripper.width/1
     cameras: list[str] = []  # the model cameras that are the robot's own; the others are for spectators
     mount: list[Mount] = []
+    tool_site: str | None = None  # optional site or body for tool.pose.linear/1 and live TF
+    tool_joints: list[str] = []  # optional subset of arm joints driven by IK (default: all arm joints)
 
 
 def names() -> list[str]:

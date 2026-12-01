@@ -8,15 +8,20 @@ How each part of `homunculus` behaves, in more detail than the [README](../READM
 - [A continuous target](#a-continuous-target)
 - [Two robots, one client](#two-robots-one-client)
 - [Stopping, recovery, reset](#stopping-recovery-reset)
+- [Telemetry, traces, and diffing](#telemetry-traces-and-diffing)
+- [Frames, grounding, and calibration](#frames-grounding-and-calibration)
+- [Qualifying any robot](#qualifying-any-robot)
 - [Output for scripts](#output-for-scripts)
 - [Units, frames, and clocks](#units-frames-and-clocks)
 - [Structured input](#structured-input)
 - [MuJoCo example](#mujoco-example)
 - [Rigs](#rigs)
 - [Camera images](#camera-images)
+- [Live video](#live-video)
 - [A downloaded benchmark task](#a-downloaded-benchmark-task)
 - [Your own robot](#your-own-robot)
 - [Python client](#python-client)
+- [Background services](#background-services)
 - [Running a service yourself](#running-a-service-yourself)
 - [Where things are stored](#where-things-are-stored)
 - [Limitations](#limitations)
@@ -24,11 +29,12 @@ How each part of `homunculus` behaves, in more detail than the [README](../READM
 ## Targets
 
 `homunculus demo start` prints where the service listens and where its files are, and saves its
-robots as targets. The demo's default target is `fake:arm`. Choose another per command with
-`-t fake:g1`, for the shell with `HOMUNCULUS_TARGET=fake:g1`, or persistently with
-`homunculus use fake:g1`. `homunculus targets` lists them; `homunculus forget NAME` removes one you connected
-yourself. When the default target is removed, no other takes its place: the next command asks
-you to choose one.
+robots as targets. Target names are kept verbatim from each robot's `robot_id` (`fake:arm`,
+`fake:g1`, `task:<name>`, `panda`, or a hyphenated name like `arm-real`). The demo's default target
+is `fake:arm`. Choose another per command with `-t fake:g1`, for the shell with
+`HOMUNCULUS_TARGET=fake:g1`, or persistently with `homunculus use fake:g1`. `homunculus targets`
+lists them; `homunculus forget NAME` removes one you connected yourself. When the default target is
+removed, no other takes its place: the next command asks you to choose one.
 
 The CLI remembers the session, context, and the last goal, stream, and operation for each
 target, so you do not copy IDs between commands.
@@ -60,6 +66,32 @@ stopped and fails. A movement that states how long it takes (a trajectory,
 timed travel) is refused before anything moves when that time, and the rest
 the robot must then be measured at, cannot fit the execution deadline. On a
 robot that runs in real time the wall deadline is compared the same way.
+For joint trajectories and smooth joint goals, a robot whose joints settle to
+rest outside `goal_tolerance` fails early with `settled_outside_tolerance`
+after `max_settle_wait_s` (2 s by default) instead of waiting out the full
+execution deadline.
+
+`homunculus goal joints` accepts both fixed-duration trajectories (`--duration S`)
+and auto-timed smooth motion (`joints.smooth/1`): when the robot offers
+`joints.smooth/1` and `--duration` is omitted, `goal joints` uses it automatically
+(pass `--smooth` to require it, `--speed-scale SCALE` in `(0, 1]` to slow it, or
+`--min-duration S` for a floor). Relative nudges work either with `--relative` or
+inline `+=` / `-=` (`homunculus goal joints joint4-=0.1 --wait`), and tolerances
+can be tightened with `--goal-tolerance` and `--path-tolerance`.
+
+`homunculus goal grasp [--min-width M] [--max-width M]` drives `gripper.grasp/1`:
+it closes the jaws until they settle and keeps squeezing preload until another
+gripper goal opens them.
+
+`homunculus goal pose` moves a tool frame in a straight line (`tool.pose.linear/1`),
+either to an absolute `X Y Z --orientation QX QY QZ QW` or by a relative
+`--delta DX DY DZ [--frame FRAME]` (default `world`, or `tool` / any calibrated
+frame in the live transform tree; omitting `--orientation` keeps the current tool
+orientation).
+
+Adding `--frames N [--camera NAME] [--contact-sheet] --save DIR` alongside `--wait`
+records a `trace-v1` bundle during the goal (see
+[Telemetry, traces, and diffing](#telemetry-traces-and-diffing)).
 
 `--dry-run` checks a request as it would be submitted, its deadlines and start
 conditions included, without reserving or moving anything, and
@@ -119,17 +151,16 @@ goals too.
 `joints.smooth/1` suits replacement: it is given positions and no duration, and
 takes the shortest smooth path within the joints' position, velocity and
 acceleration limits, from rest or from a goal it replaces. `fake:arm` and
-`mujoco` offer it when started with `--backend-arg smooth=true`. It has no
-command of its own:
+`mujoco` offer it when started with `--backend-arg smooth=true`. Omitting
+`--duration` on `homunculus goal joints` selects it automatically (or pass
+`--smooth` to require it):
 
 ```sh
-homunculus goal submit --file - --replace GOAL_ID --wait <<'JSON'
-{"profile": "joints.smooth/1", "target": "arm", "positions": {"joint4": -1.5}}
-JSON
+homunculus goal joints joint4=-1.5 --speed-scale 0.8 --replace GOAL_ID --wait
 ```
 
-`speed_scale` (above 0, at most 1) slows it, and `min_duration_s` makes it take
-at least that long.
+`--speed-scale` (`speed_scale`, above 0 and at most 1) slows it, and
+`--min-duration` (`min_duration_s`) makes it take at least that long.
 
 ## A continuous target
 
@@ -189,7 +220,7 @@ refuses what a robot does not offer before sending anything:
 
 ```console
 $ homunculus -t fake:g1 goal joints joint4=-2.2
-error: fake-g1 does not offer joints.trajectory/1 as a goal; it offers: base.planar_velocity/1 on 'base' (goal/stream), hand.posture/1 on 'left_hand' (goal) [unsupported_profile]
+error: fake:g1 does not offer joints.trajectory/1 as a goal; it offers: base.planar_velocity/1 on 'base' (goal/stream), hand.posture/1 on 'left_hand' (goal) [unsupported_profile]
 ```
 
 The service applies the same rule to requests that reach it some other way.
@@ -199,10 +230,19 @@ The service applies the same rule to requests that reach it some other way.
 ```sh
 homunculus stop                 # stop everything this session commands; waits for measured standstill
 homunculus stop --operator      # needs no session and no current context
-homunculus manage recover       # after an unconfirmed stop faulted a resource
-homunculus manage world.reset   # fake and mujoco: new world, new context; open a new session afterwards
+homunculus manage recover       # live op: clears faults without ending the session or context
+homunculus manage world.reset   # context_reset op: new world, new context; open a new session afterwards
 homunculus events               # numbered runtime events; --follow to keep reading
 ```
+
+Each management operation declares an `OperationSpec` with a `scope`:
+
+- `live` (such as `recover`, or hardware operations like `torque.off` / `torque.on`): stops any
+  active motion first, runs the backend operation, and keeps the current `context_id` and active
+  session intact (`new_context_id` is `null`).
+- `context_reset` (such as `world.reset` or `episode.finish`): stops active motion, rotates
+  `context_id`, and revokes the active session so clients must open a fresh session in the new
+  world.
 
 The service answers a stop, a goal cancellation, and the closing of a stream or
 session from workers it keeps for them. Other requests do not delay them,
@@ -224,6 +264,91 @@ fell behind, or that reconnects after the service restarted, gets an
 `homunculus goal inspect` and `homunculus operation inspect` are the record of what
 happened. A service serves 8 event readers at a time and refuses a further one
 with `too_many_subscribers`.
+
+## Telemetry, traces, and diffing
+
+Each runtime keeps a bounded in-memory ring of recent control-loop ticks
+(`tick_retention`, default 6,000 ticks), exposed at
+`GET /v1/robots/{robot_id}/ticks?after=N&limit=M`. Each `Tick` records the
+control-loop sequence number, execution time, host timestamp, resource samples,
+active holding references, and live transforms. If older ticks rotated out before
+`after`, the response sets `gap: true` so clients never silently miss data.
+
+Three CLI workflows build on `/ticks` and `/events` on the client side:
+
+```sh
+# 1. Periodic live observations (with optional camera snapshots)
+homunculus observe --follow --every 0.5 --count 10 --camera all --save ./snaps
+
+# 2. Continuous trace-v1 recording (control-rate ticks + periodic camera frames)
+homunculus record --out ./trace-a --camera all --every 0.2 --duration 5 --contact-sheet
+
+# 3. Record one goal's full ticks and N uniformly spaced camera frames
+homunculus goal joints joint4=-1.8 --wait --frames 6 --camera all --contact-sheet --save ./trace-move
+
+# 4. Compare any two trace-v1 bundles (for example MuJoCo sim vs. physical hardware)
+homunculus diff ./trace-sim ./trace-real
+```
+
+A `trace-v1` directory is written atomically and contains `meta.json` (the robot's
+description and goal metadata), `ticks.jsonl` (one `Tick` per line), `frames/` and
+`frames.jsonl` (saved images linked to their `tick_sequence`), `summary.json`
+(per-joint tracking RMSE, peak error, and hardware load/voltage/temperature stats
+when reported), and optionally `contact_sheet.jpg` (requires Pillow). When `--save`
+is omitted on `goal ... --frames`, traces go under `$HOMUNCULUS_HOME/traces/`.
+
+`homunculus diff TRACE_A TRACE_B` aligns two `trace-v1` bundles over their common
+resources, joints, and overlapping elapsed duration, reporting per-joint RMSE, peak
+delta, mean bias, and final delta (text table by default, or structured JSON with
+`--json`).
+
+## Frames, grounding, and calibration
+
+Backends with kinematics publish live directed edges (`FrameTransform`) in
+`Observation.transforms` and `Tick.transforms`, each tagged with a
+`CalibrationStatus`:
+
+- `sim_exact`: exact simulator geometry (MuJoCo rigs).
+- `calibrated`: measured per-unit hardware calibration loaded from disk.
+- `nominal`: uncalibrated CAD / URDF kinematics on physical hardware.
+- `uncalibrated`: no measured intrinsics or pose.
+
+`homunculus ground` resolves frames and projects between 3D points and image pixels:
+
+```sh
+homunculus ground pose hand --in world
+homunculus ground pose hand --in panda_link0
+homunculus ground project 0.45 0.0 0.15 --camera wrist --frame world
+homunculus ground unproject 320 240 --camera wrist --depth 0.35
+homunculus ground unproject 320 240 --camera wrist --plane-z 0.05 --in world
+```
+
+`ground project` and `ground unproject` refuse uncalibrated cameras (or frame paths
+crossing an uncalibrated edge) with `uncalibrated_sensor`.
+
+Hardware backends can load an optional boundary-validated `RobotCalibration` JSON
+file via `homunculus.kinematics.load_calibration(robot_id, path)` (defaulting to
+`$HOMUNCULUS_HOME/calibration/<robot_id>.json`). It supports per-joint range
+overrides (`joint_min_override`, `joint_max_override`), hinge-gripper linear
+mapping (`gripper_empty_rad`, `gripper_open_rad`, `gripper_max_width_m`), and
+calibrated cameras (`cameras[name]` with `parent_frame`, `focal_px`,
+`principal_px`, `position_m`, `orientation_xyzw`, and optional
+`reprojection_error_px`). When loaded, the backend reports its short SHA-256 digest
+under `revisions.calibration_sha256` in `homunculus --json describe`.
+
+## Qualifying any robot
+
+`homunculus check` qualifies any connected target (`fake`, `mujoco`, `task`, or a
+physical robot) entirely through `RobotClient`:
+
+```sh
+homunculus check                     # static hold, per-joint reach & return, gripper, cameras
+homunculus check --out ./qual-trace  # also writes a trace-v1 bundle for `homunculus diff`
+```
+
+Pass `--hold S` (default 2 s) and `--move S` (default 1.5 s) to tune the hold and
+fixed-trajectory step durations. It exits 0 when every step passes and 1 if any
+step fails.
 
 ## Output for scripts
 
@@ -412,6 +537,8 @@ model = "table.xml"                # an MJCF file in this folder
 arm = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"]
 gripper = ["finger_joint1", "finger_joint2"]   # optional: finger joints that slide
 cameras = ["wrist", "workspace"]   # optional: the model cameras that are the robot's own
+tool_site = "hand"                 # optional: site or body for live TF and tool.pose.linear/1
+tool_joints = []                   # optional: subset of arm joints driven by IK (default: all arm joints)
 
 [[mount]]                          # optional, repeatable: a camera fixed to one of the robot's bodies
 camera = "wrist"
@@ -560,10 +687,13 @@ Every image says how it was taken, the same way whatever produced it:
 | --- | --- |
 | `kind`, `media_type`, `width`, `height` | `rgb` or `depth`, the encoding (`image/jpeg`, `image/png`, or `application/x-npy` for depth), and the size in pixels |
 | `capture_time_ns`, `clock_id`, `clock_epoch` | When the camera captured it, on which clock |
-| `focal_px`, `principal_px` | The lens, as an ideal pinhole: focal lengths and principal point in pixels, from the top-left corner. Images are undistorted. |
-| `camera_pose` | Where the camera was at capture: `position_m` and `orientation_xyzw` in `frame_id`, with optical axes x right, y down, z forward |
+| `calibration` | One of `sim_exact`, `calibrated`, `nominal`, or `uncalibrated` |
+| `focal_px`, `principal_px` | The lens, as an ideal pinhole: focal lengths and principal point in pixels, from the top-left corner (`null` when `calibration` is `uncalibrated`). Images are undistorted. |
+| `camera_pose` | Where the camera was at capture: `position_m` and `orientation_xyzw` in `frame_id`, with optical axes x right, y down, z forward (`null` when `calibration` is `uncalibrated`) |
 
-A depth image holds float32 metres along the optical axis, pixel for pixel
+The schema enforces this invariant: an `uncalibrated` image must leave `focal_px`,
+`principal_px`, and `camera_pose` as `null`, and any other calibration status must
+supply all three. A depth image holds float32 metres along the optical axis, pixel for pixel
 with the `rgb` image captured with it. A pixel (u, v) with depth d is the point
 ((u + 0.5 − cx)·d/fx, (v + 0.5 − cy)·d/fy, d) in the camera's optical frame;
 `camera_pose` takes it to the world. The MuJoCo backend sends `rgb` only; the
@@ -697,9 +827,8 @@ What the adapter maps, and what it does not:
   the gap the jaws stop at. It succeeds if that gap is wider than `min_width_m`
   and no wider than `max_width_m` (left out: 0.01 m and 0.10 m), and fails with
   `nothing_grasped` or `unexpected_width` otherwise. The jaws keep squeezing
-  until another gripper goal. It has no command of its own: use
-  `homunculus goal submit --file` with
-  `{"profile": "gripper.grasp/1", "target": "left_gripper"}`.
+  until another gripper goal. Command it with `homunculus goal grasp [--min-width M]
+  [--max-width M] --wait` (or `goal submit --file`).
 - `tool.pose.linear/1` on `left_hand` and `right_hand` (the task's `left_tool`
   and `right_tool` sites), executed as the task's `step` actions with a hand
   target moving every 0.1 s along a straight segment and a shortest-path turn,
@@ -799,19 +928,47 @@ Rules a backend keeps:
   `none` (a fake that sets its joints as commanded), `simulated`, or `real`.
   `homunculus describe` shows it after the robot's name, as in
   `panda  (mujoco backend, simulated physics)`.
+- `describe()` declares management operations as `list[OperationSpec]` with
+  `scope="live"` (stops active motion while keeping `context_id` and the active
+  session, such as `recover` or a hardware backend's `torque.off`/`torque.on`) or
+  `scope="context_reset"` (rotates `context_id` and ends the session, such as
+  `world.reset` or `episode.finish`).
+- `advance()` may populate `Feedback.transforms` with live `FrameTransform` edges
+  (for example from `homunculus.kinematics.ModelKinematics`, which also provides
+  thread-safe damped least-squares IK for `tool.pose.linear/1` without stepping a
+  simulator). Physical robot backends can read optional per-unit calibration files
+  through `homunculus.kinematics.load_calibration()`.
 - `capture()` runs on request threads while the control thread calls
   `advance()`, so it reads the robot's state under a lock of its own, as
   `backends/mujoco.py` does. It returns `Frame`s: the bytes, and a
   `CameraImage` in the conventions of [Camera images](#camera-images).
   Convert what your source gives into them there: undistort the image, state
   the lens in pixels, and turn the camera's rotation to optical axes, as
-  `backends/task.py` does for the task simulator's MuJoCo camera axes.
+  `backends/task.py` does for the task simulator's MuJoCo camera axes. If a camera
+  is not calibrated, set `calibration="uncalibrated"` and leave `focal_px`,
+  `principal_px`, and `camera_pose` as `None`.
 - A camera with `kind="camera"` is one of the robot's own; one with
   `kind="spectator_camera"` is for people and plays only as live video. A
   camera whose `SensorInfo` has `video_fps` is captured that many times a
   second for each viewer of its live video, and then returns one `rgb` frame
   in a format browsers show, such as JPEG. Leave `video_fps` out for a camera
   whose captures are costly or counted.
+
+### Packaging a backend
+
+Robot-specific drivers do not need to live inside the `homunculus` repository. A
+separate Python package can expose one or more named backends through the
+`homunculus.backends` entry-point group in its `pyproject.toml`:
+
+```toml
+[project.entry-points."homunculus.backends"]
+my_robot = "homunculus_my_robot:robots"
+```
+
+Once that package is installed in the same environment, `homunculus service start
+--backend my_robot` and `homunculus serve --backend my_robot` discover it by name
+(built-in names `fake`, `mujoco`, and `task` cannot be shadowed). Direct
+`--backend MODULE:FUNCTION` always works without packaging.
 
 A new kind of motion is a new profile, written in one place, in your own
 module or package: a `profiles.Profile` passed to `profiles.register()`. It
@@ -870,6 +1027,23 @@ session, or release it first with `homunculus session close`.
 `open_session()` and `close_session()` are for a session that outlives one
 block, as the CLI's does from one command to the next.
 
+## Background services
+
+`homunculus service` manages a detached background service for any backend (not
+only demos), storing its journal, tokens, and `service.json` in
+`$HOMUNCULUS_HOME/service` by default (or `--home DIR` to run multiple services
+side by side):
+
+```sh
+homunculus service start so101 --backend-arg smooth=true
+homunculus service status
+homunculus service stop
+
+# Or a custom / installed hardware backend beside a simulated rig:
+homunculus service start --backend my_robot:robots --home ~/.homunculus/svc-real
+homunculus service stop --home ~/.homunculus/svc-real
+```
+
 ## Running a service yourself
 
 ```sh
@@ -908,15 +1082,20 @@ with status 1 and one line saying why.
 ## Where things are stored
 
 `$HOMUNCULUS_HOME` (default `~/.homunculus`) holds `targets.json` (targets,
-their tokens, and the session bookkeeping; mode 0600) and, while it runs, the
-demo service's files under `demo/`. `homunculus demo stop` removes the demo's files
-and targets; when no targets remain, `targets.json` and an empty home directory
-are removed too. A `homunculus demo start` that fails, or is ended with Ctrl-C or
-`SIGTERM` before it reports the service, leaves no service and no files.
+their tokens, and the session bookkeeping; mode 0600) and, while they run, the
+demo service's files under `demo/` and the default background service's files
+under `service/`. `homunculus demo stop` and `homunculus service stop` remove
+their service's files and targets; when no targets remain, `targets.json` and an
+empty home directory are removed too. A `demo start` or `service start` that
+fails, or is ended with Ctrl-C or `SIGTERM` before it reports the service, leaves
+no service and no files.
 
 `images/` holds the camera images `homunculus observe` saved without `--save`,
-and the pictures `homunculus install` took. Nothing removes them, and a home
-that holds them is not removed.
+and the pictures `homunculus install` and `homunculus check` took. `traces/`
+holds `trace-v1` bundles recorded by `goal ... --wait --frames` when `--save` is
+omitted. `calibration/<robot_id>.json` is the default location checked by
+`load_calibration()`. Nothing removes `images/`, `traces/`, or `calibration/`,
+and a home that holds them is not removed.
 
 The robots that rigs download are not in `$HOMUNCULUS_HOME`. They are in the
 `mujoco-menagerie` package's cache (see
@@ -938,10 +1117,12 @@ stopped while it was starting.
 
 ## Limitations
 
-- A prototype for validating the interface. No physical robot, vendor SDK, or
-  native controller is connected. It needs Python 3.15, and was run on macOS arm64 and on
-  Linux x86_64 (Debian 13, in the image the Dockerfile builds), each with Python 3.15.2. It
-  needs a POSIX system, for file locks and signals; Windows is not supported.
+- Core ships fake robots, MuJoCo rigs, and the benchmark task adapter; physical
+  robot drivers live in separate packages or branches and connect via
+  `homunculus.backends` entry points or `MODULE:FUNCTION`. It needs Python 3.15,
+  and was run on macOS arm64 and on Linux x86_64 (Debian 13, in the image the
+  Dockerfile builds), each with Python 3.15.2. It needs a POSIX system, for file
+  locks and signals; Windows is not supported.
 - The fake robots prove protocol behavior only. `fake:g1` does not simulate
   balance or gait and says so in its description.
 - Plain HTTP on loopback with static bearer tokens. Do not expose it to a
@@ -964,9 +1145,13 @@ stopped while it was starting.
   is reported as unavailable. No MCP adapter yet.
 - Profiles implemented: `joints.trajectory/1`, `joints.smooth/1`,
   `gripper.width/1`, `gripper.grasp/1`, `hand.posture/1`, `tool.pose.linear/1`,
-  `base.planar_velocity/1`. Only the `task` backend offers `tool.pose.linear/1`
-  and `gripper.grasp/1`. `gripper.width/1` completing on contact
+  `base.planar_velocity/1`. `tool.pose.linear/1` is offered by `task` and by any
+  MuJoCo rig whose `rig.toml` names `tool_site` (`panda`, `so101`, `ur5e`);
+  `gripper.grasp/1` is offered by `task` and any external backend that binds it;
+  `joints.smooth/1` is offered by `fake:arm` and `mujoco` with
+  `--backend-arg smooth=true`. `gripper.width/1` completing on contact
   (`contact_detected`) is not implemented, and is rejected as unsupported.
+- `--contact-sheet` requires Pillow (installed with the `[mujoco]` extra).
 - The task adapter's tracking tolerance was qualified on recorded walks of one
   task. It catches a base that stops against an obstacle; a slow sideways push
   (under about 0.1 m/s) that slides along the obstacle can still pass.

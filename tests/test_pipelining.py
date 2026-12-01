@@ -773,7 +773,7 @@ def test_client_and_cli_support_after_and_replace_with_unchanged_defaults(
     monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
     with _serving(service) as url:
         assert cli_main(["connect", url, "--token", "client-token"]) == 0
-        assert cli_main(["use", "fake:arm"]) == 0
+        assert cli_main(["use", "fake-arm"]) == 0
         capsys.readouterr()
 
         # Default describe text has no queued annotation when nothing is queued.
@@ -817,7 +817,7 @@ def test_client_and_cli_support_after_and_replace_with_unchanged_defaults(
         capsys.readouterr()
 
         # Also test RobotClient.submit_goal(replace_goal_id=...) mid-motion directly over HTTP.
-        with RobotClient(TargetStore().get("fake:arm")) as client:
+        with RobotClient(TargetStore().get("fake-arm")) as client:
             arm.run(0.4)  # g1 moving
             g_redirect = client.submit_goal(move_joint1(-0.5, at=1.5), replace_goal_id=g1_id)
             assert g_redirect.contract.replace_goal_id == g1_id

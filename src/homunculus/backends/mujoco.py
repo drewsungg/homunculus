@@ -54,6 +54,7 @@ from PIL import Image
 
 from .. import rigs
 from ..journal import Journal
+from ..kinematics import ModelKinematics
 from ..models import (
     TERMINAL_GOAL_STATES,
     BackendInfo,
@@ -66,15 +67,17 @@ from ..models import (
     JointLimit,
     JointTrajectoryGoal,
     JointTrajectoryLimits,
+    OperationSpec,
     Pose,
     ProfileBinding,
     RobotError,
     Sample,
     SensorInfo,
     SessionOpen,
+    ToolPoseLimits,
     TrajectoryPoint,
 )
-from ..profiles import ActivityStatus, JointPathJudge, JointReference, WidthJudge
+from ..profiles import ActivityStatus, JointPathJudge, JointReference, PoseJudge, WidthJudge
 from ..runtime import (
     Backend,
     BackendFacts,
@@ -181,7 +184,7 @@ class _Motion:
     activity_id: str
     started: float
     columns: list[int]  # which of the group's joints the action commands
-    judge: JointPathJudge | WidthJudge  # holds the goal's action and limits
+    judge: JointPathJudge | WidthJudge | PoseJudge  # holds the goal's action and limits
 
 
 @dataclass
@@ -295,6 +298,38 @@ class MujocoBackend(Backend):
                 complete_on=["width_reached"],
             )
             self._groups["gripper"] = self._group("gripper", fingers, 0.005, self._gripper_limits.settle_time_s)
+        self._tool_joints = list(rig.tool_joints) if rig.tool_joints else list(arm)
+        unknown_tool = [name for name in self._tool_joints if name not in arm]
+        if unknown_tool:
+            raise StartupError(f"rig.toml tool_joints names {unknown_tool}, which are not in arm")
+        all_joints = [*arm, *gripper]
+        self._kinematics = ModelKinematics(
+            self._model,
+            joint_names=all_joints,
+            tool_frame=rig.tool_site,
+            camera_names=[name for name, kind in self._cameras.items() if kind == "camera"],
+            calibration="sim_exact",
+        )
+        self._tool_limits: ToolPoseLimits | None = None
+        if rig.tool_site is not None:
+            self._tool_limits = ToolPoseLimits(
+                profile="tool.pose.linear/1",
+                control_point=rig.tool_site,
+                frames=["world"],
+                workspace_min_m=[-1.5, -1.5, -0.5],
+                workspace_max_m=[1.5, 1.5, 2.0],
+                min_speed_m_s=0.01,
+                max_speed_m_s=0.5,
+                default_speed_m_s=0.15,
+                max_rotation_rate_rad_s=1.0,
+                path_tolerance_m=0.08,
+                position_tolerance_m=0.015,
+                max_position_tolerance_m=0.05,
+                orientation_tolerance_rad=0.12,
+                max_orientation_tolerance_rad=0.5,
+                settle_time_s=0.2,
+                max_settle_wait_s=2.0,
+            )
         self._reset()
 
     def _joint(self, name: str, kinds: Sequence[mujoco.mjtJoint]) -> int:
@@ -413,6 +448,23 @@ class MujocoBackend(Backend):
                     replaceable=True,
                 )
             )
+        if self._tool_limits is not None:
+            bindings.append(
+                ProfileBinding(
+                    profile="tool.pose.linear/1",
+                    target="arm",
+                    role="arm",
+                    resources=["arm"],
+                    modes=["goal"],
+                    controller="mujoco_arm_ik",
+                    assistance=(
+                        "damped least-squares Jacobian IK along a straight tool segment through force-limited "
+                        "actuators; no collision avoidance"
+                    ),
+                    stop_deadline_wall_s=1.0,
+                    limits=self._tool_limits,
+                )
+            )
         if self._gripper_limits is not None:
             bindings.append(
                 ProfileBinding(
@@ -480,7 +532,10 @@ class MujocoBackend(Backend):
             resources=[group.spec for group in self._groups.values()],
             bindings=bindings,
             concurrent=[list(self._groups)] if len(self._groups) > 1 else [],
-            management=["recover", "world.reset"],
+            management=[
+                OperationSpec(name="recover", scope="live"),
+                OperationSpec(name="world.reset", scope="context_reset"),
+            ],
             period_s=PERIOD_S,
         )
 
@@ -488,6 +543,8 @@ class MujocoBackend(Backend):
         group = self._groups[contract.resources[0]]
         if isinstance(contract.judge, JointPathJudge):
             columns = [group.spec.joints.index(name) for name in contract.judge.joints]
+        elif isinstance(contract.judge, PoseJudge):
+            columns = [group.spec.joints.index(name) for name in self._tool_joints]
         else:
             columns = list(range(len(group.spec.joints)))
         group.motion = _Motion(activity_id, self._data.time, columns, contract.judge)
@@ -589,7 +646,15 @@ class MujocoBackend(Backend):
                 mujoco.mj_step(model, data)
                 self._behind -= step
 
-        feedback = Feedback(execution_time_s=data.time, samples={}, lag_s=self._lag)
+        all_qpos = {
+            name: q
+            for group in self._groups.values()
+            for name, q in zip(group.spec.joints, data.qpos[group.qpos].tolist(), strict=True)
+        }
+        kin = self._kinematics.snapshot(all_qpos)
+        tool_snapshot = kin.tool_pose if self._tool_limits is not None else None
+
+        feedback = Feedback(execution_time_s=data.time, samples={}, transforms=kin.transforms, lag_s=self._lag)
         for rid, group in self._groups.items():
             names = group.spec.joints
             positions, velocities = data.qpos[group.qpos], data.qvel[group.dof]
@@ -598,6 +663,12 @@ class MujocoBackend(Backend):
                 "velocities": dict(zip(names, velocities.tolist(), strict=True)),
                 "actuator_forces": dict(zip(names, data.qfrc_actuator[group.dof].tolist(), strict=True)),
             }
+            if rid == "arm" and tool_snapshot is not None:
+                values["tool"] = {
+                    "frame_id": "world",
+                    "position_m": tool_snapshot[0],
+                    "orientation_xyzw": tool_snapshot[1],
+                }
             if rid == "gripper":
                 values["width_m"] = float(positions.sum())
             feedback.samples[rid] = Sample(
@@ -644,6 +715,36 @@ class MujocoBackend(Backend):
                 status = judge.update(elapsed, positions[columns].tolist(), velocities[columns].tolist(), step)
                 if status.phase != "failed":
                     rates[columns] = wanted
+            elif isinstance(judge, PoseJudge):
+                elapsed = data.time - motion.started
+                ref_pos, ref_quat = judge.reference(elapsed)
+                seed = {
+                    name: q
+                    for g in self._groups.values()
+                    for name, q in zip(g.spec.joints, g.reference.tolist(), strict=True)
+                }
+                solved = self._kinematics.ik_step(
+                    seed,
+                    ref_pos,
+                    ref_quat,
+                    joint_names=self._tool_joints,
+                    damping=0.03,
+                    max_iters=3,
+                    rot_weight=0.35,
+                    step_limit=0.04,
+                )
+                prev_ref = group.reference[motion.columns].copy()
+                next_ref = np.array([solved[name] for name in self._tool_joints], dtype=float)
+                group.reference[motion.columns] = next_ref
+                cur_q = {
+                    name: q
+                    for g in self._groups.values()
+                    for name, q in zip(g.spec.joints, data.qpos[g.qpos].tolist(), strict=True)
+                }
+                cur_pos, cur_quat = self._kinematics.tool_pose(cur_q)
+                status = judge.update(elapsed, cur_pos, cur_quat, step)
+                if status.phase != "failed" and step > 0:
+                    rates[motion.columns] = (next_ref - prev_ref) / step
             else:
                 # gripper.width/1: walk every finger's reference toward an equal share of the gap.
                 fingers = len(group.reference)

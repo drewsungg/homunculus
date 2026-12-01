@@ -32,6 +32,7 @@ from ..models import (
     HandPostureLimits,
     JointLimit,
     JointTrajectoryLimits,
+    OperationSpec,
     ProfileBinding,
     RobotError,
     Sample,
@@ -278,7 +279,7 @@ def robots(smooth: bool | str = False) -> dict[str, Backend]:
         raise StartupError(f"backend option smooth={smooth!r} must be 'true' or 'false'")
     enable_smooth = smooth if isinstance(smooth, bool) else smooth.strip().lower() in ("true", "1", "yes")
     clock = SystemClock()
-    return {"fake-g1": FakeBackend("g1", clock), "fake-arm": FakeBackend("arm", clock, smooth=enable_smooth)}
+    return {"fake:g1": FakeBackend("g1", clock), "fake:arm": FakeBackend("arm", clock, smooth=enable_smooth)}
 
 
 class FakeBackend(Backend):
@@ -358,7 +359,10 @@ class FakeBackend(Backend):
             resources=[group.spec for group in self._groups.values()],
             bindings=self._robot.bindings,
             concurrent=self._robot.concurrent,
-            management=["recover", "world.reset"],
+            management=[
+                OperationSpec(name="recover", scope="live"),
+                OperationSpec(name="world.reset", scope="context_reset"),
+            ],
             period_s=PERIOD_S,
         )
 

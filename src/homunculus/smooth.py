@@ -41,6 +41,7 @@ class JointSmoothLimits(Model):
     goal_tolerance: float
     settle_velocity: float
     settle_time_s: float
+    max_settle_wait_s: float = Field(default=2.0, gt=0)
 
 
 @dataclass(frozen=True)
@@ -255,6 +256,7 @@ class SmoothJudge(MotionJudge):
         super().__init__()
         self.action, self.limits, self.plan = action, limits, plan
         self.settled_for = 0.0
+        self.stalled_for = 0.0
         self.peak_error = 0.0
 
     @property
@@ -292,18 +294,38 @@ class SmoothJudge(MotionJudge):
         if elapsed < self.plan.duration_s:
             return ActivityStatus("executing")
         goal_errors = [abs(q - curve.target) for q, curve in zip(positions, self.plan.curves, strict=True)]
-        settled = max(goal_errors) <= action.goal_tolerance and max(map(abs, velocities)) <= limits.settle_velocity
-        self.settled_for = self.settled_for + dt if settled else 0.0
-        if self.settled_for < limits.settle_time_s:
-            return ActivityStatus("finishing")
-        return ActivityStatus(
-            "done",
-            {
-                "duration_s": self.plan.duration_s,
-                "peak_tracking_error": self.peak_error,
-                "final_error": dict(zip(self.plan.joints, goal_errors, strict=True)),
-            },
-        )
+        goal_worst, goal_worst_error = max(enumerate(goal_errors), key=lambda item: item[1])
+        slow = max(map(abs, velocities)) <= limits.settle_velocity
+        within = goal_worst_error <= action.goal_tolerance
+        self.settled_for = self.settled_for + dt if slow and within else 0.0
+        self.stalled_for = self.stalled_for + dt if slow and not within else 0.0
+        if self.settled_for >= limits.settle_time_s:
+            return ActivityStatus(
+                "done",
+                {
+                    "duration_s": self.plan.duration_s,
+                    "peak_tracking_error": self.peak_error,
+                    "final_error": dict(zip(self.plan.joints, goal_errors, strict=True)),
+                },
+            )
+        if elapsed >= self.plan.duration_s + limits.max_settle_wait_s and self.stalled_for >= limits.settle_time_s:
+            joint = self.plan.joints[goal_worst]
+            return ActivityStatus(
+                "failed",
+                {
+                    "joint": joint,
+                    "duration_s": self.plan.duration_s,
+                    "peak_tracking_error": self.peak_error,
+                    "final_error": dict(zip(self.plan.joints, goal_errors, strict=True)),
+                    "goal_tolerance": action.goal_tolerance,
+                },
+                error="settled_outside_tolerance",
+                detail=(
+                    f"{joint} settled {goal_worst_error:.4f} from target after "
+                    f"{elapsed - self.plan.duration_s:.2f} s (goal_tolerance={action.goal_tolerance:g})"
+                ),
+            )
+        return ActivityStatus("finishing")
 
 
 def _resolve_smooth(action: JointSmoothGoal, limits: JointSmoothLimits) -> JointSmoothGoal:

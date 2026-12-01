@@ -549,6 +549,7 @@ class TrajectoryJudge(MotionJudge):
         super().__init__()
         self.action, self.limits = action, limits
         self.settled_for = 0.0
+        self.stalled_for = 0.0
         self.peak_error = 0.0
 
     @property
@@ -570,29 +571,44 @@ class TrajectoryJudge(MotionJudge):
         action, limits = self.action, self.limits
         reference, _ = sample_trajectory(action.points, elapsed)
         errors = [abs(q - r) for q, r in zip(positions, reference, strict=True)]
-        worst = max(range(len(errors)), key=errors.__getitem__)
-        self.peak_error = max(self.peak_error, errors[worst])
-        if errors[worst] > action.path_tolerance:
+        worst, worst_error = max(enumerate(errors), key=lambda item: item[1])
+        self.peak_error = max(self.peak_error, worst_error)
+        if worst_error > action.path_tolerance:
             measurements = {
                 "joint": action.joints[worst],
-                "tracking_error": errors[worst],
+                "tracking_error": worst_error,
                 "path_tolerance": action.path_tolerance,
                 "at_s": elapsed,
             }
             detail = "measured position left the tolerance around the reference path"
             return ActivityStatus("failed", measurements, error="path_tolerance_violated", detail=detail)
-        if elapsed < action.points[-1].time_s:
+        duration = action.points[-1].time_s
+        if elapsed < duration:
             return ActivityStatus("executing")
         slow = all(abs(v) <= limits.settle_velocity for v in velocities)
-        self.settled_for = self.settled_for + dt if slow and errors[worst] <= action.goal_tolerance else 0.0
-        if self.settled_for < limits.settle_time_s:
-            return ActivityStatus("finishing")
-        measurements = {
-            "final_error": dict(zip(action.joints, errors, strict=True)),
-            "peak_tracking_error": self.peak_error,
-            "goal_tolerance": action.goal_tolerance,
-        }
-        return ActivityStatus("done", measurements)
+        within = worst_error <= action.goal_tolerance
+        self.settled_for = self.settled_for + dt if slow and within else 0.0
+        self.stalled_for = self.stalled_for + dt if slow and not within else 0.0
+        if self.settled_for >= limits.settle_time_s:
+            measurements = {
+                "final_error": dict(zip(action.joints, errors, strict=True)),
+                "peak_tracking_error": self.peak_error,
+                "goal_tolerance": action.goal_tolerance,
+            }
+            return ActivityStatus("done", measurements)
+        if elapsed >= duration + limits.max_settle_wait_s and self.stalled_for >= limits.settle_time_s:
+            measurements = {
+                "joint": action.joints[worst],
+                "final_error": dict(zip(action.joints, errors, strict=True)),
+                "peak_tracking_error": self.peak_error,
+                "goal_tolerance": action.goal_tolerance,
+            }
+            detail = (
+                f"{action.joints[worst]} settled {worst_error:.4f} from target after "
+                f"{elapsed - duration:.2f} s (goal_tolerance={action.goal_tolerance:g})"
+            )
+            return ActivityStatus("failed", measurements, error="settled_outside_tolerance", detail=detail)
+        return ActivityStatus("finishing")
 
 
 class WidthJudge(MotionJudge):
@@ -639,6 +655,50 @@ class PostureJudge(MotionJudge):
         return ActivityStatus("done", {"posture": self.action.posture, "max_error_rad": error})
 
 
+@dataclass(frozen=True)
+class PosePath:
+    """Straight-segment position + shortest-arc quaternion smoothstep path for tool.pose.linear/1."""
+
+    start_m: tuple[float, float, float]
+    start_xyzw: tuple[float, float, float, float]
+    goal_m: tuple[float, float, float]
+    goal_xyzw: tuple[float, float, float, float]
+    duration_s: float
+
+    @classmethod
+    def from_goal(
+        cls,
+        action: ToolPoseGoal,
+        limits: ToolPoseLimits,
+        start_m: Sequence[float],
+        start_xyzw: Sequence[float],
+    ) -> PosePath:
+        aligned = _same_hemisphere(start_xyzw, action.orientation_xyzw)
+        distance = math.dist(start_m, action.position_m)
+        turn = quaternion_angle(aligned, action.orientation_xyzw)
+        # A smoothstep's peak rate is 1.5 times its mean.
+        duration_s = max(1.5 * distance / action.speed_m_s, 1.5 * turn / limits.max_rotation_rate_rad_s, 0.2)
+        return cls(
+            start_m=(float(start_m[0]), float(start_m[1]), float(start_m[2])),
+            start_xyzw=(aligned[0], aligned[1], aligned[2], aligned[3]),
+            goal_m=(float(action.position_m[0]), float(action.position_m[1]), float(action.position_m[2])),
+            goal_xyzw=(
+                float(action.orientation_xyzw[0]),
+                float(action.orientation_xyzw[1]),
+                float(action.orientation_xyzw[2]),
+                float(action.orientation_xyzw[3]),
+            ),
+            duration_s=duration_s,
+        )
+
+    def reference(self, elapsed: float) -> tuple[list[float], list[float]]:
+        """The reference position and xyzw orientation `elapsed` seconds after activation."""
+        t = min(1.0, max(0.0, elapsed / self.duration_s))
+        s = t * t * (3 - 2 * t)
+        position = [a + s * (b - a) for a, b in zip(self.start_m, self.goal_m, strict=True)]
+        return position, _slerp(self.start_xyzw, self.goal_xyzw, s)
+
+
 class PoseJudge(MotionJudge):
     """tool.pose.linear/1. The reference moves the tool origin along the straight segment from where it was
     measured at activation to the goal, and turns it along the shortest rotation, both on a smoothstep
@@ -655,20 +715,16 @@ class PoseJudge(MotionJudge):
     ):
         super().__init__()
         self.action, self.limits = action, limits
-        self.start_m, self.start_xyzw = list(start_m), _same_hemisphere(start_xyzw, action.orientation_xyzw)
-        distance = math.dist(self.start_m, action.position_m)
-        turn = quaternion_angle(self.start_xyzw, action.orientation_xyzw)
-        # A smoothstep's peak rate is 1.5 times its mean.
-        self.duration_s = max(1.5 * distance / action.speed_m_s, 1.5 * turn / limits.max_rotation_rate_rad_s, 0.2)
+        self.path = PosePath.from_goal(action, limits, start_m, start_xyzw)
+        self.start_m = list(self.path.start_m)
+        self.start_xyzw = list(self.path.start_xyzw)
+        self.duration_s = self.path.duration_s
         self.within_for = 0.0
         self.peak_path_error = 0.0
 
     def reference(self, elapsed: float) -> tuple[list[float], list[float]]:
         """The reference position and xyzw orientation `elapsed` seconds after activation."""
-        t = min(1.0, max(0.0, elapsed / self.duration_s))
-        s = t * t * (3 - 2 * t)
-        position = [a + s * (b - a) for a, b in zip(self.start_m, self.action.position_m, strict=True)]
-        return position, _slerp(self.start_xyzw, self.action.orientation_xyzw, s)
+        return self.path.reference(elapsed)
 
     @measures
     def update(self, elapsed: float, position_m: Sequence[float], xyzw: Sequence[float], dt: float) -> ActivityStatus:

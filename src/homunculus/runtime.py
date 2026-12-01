@@ -43,6 +43,7 @@ from .models import (
     Contract,
     ControlLoop,
     Event,
+    FrameTransform,
     Goal,
     GoalResult,
     GoalSpec,
@@ -51,6 +52,7 @@ from .models import (
     ManagementRequest,
     Observation,
     Operation,
+    OperationSpec,
     ProfileBinding,
     ResourceStatus,
     Retained,
@@ -68,6 +70,7 @@ from .models import (
     StreamUpdate,
     StreamUpdateResult,
     TargetAck,
+    TickBatch,
     Unavailable,
     ValidateRequest,
     Validation,
@@ -139,7 +142,7 @@ class BackendFacts:
     bindings: list[ProfileBinding]
     # Groups of resources whose controllers are validated to run at the same time.
     concurrent: list[list[str]]
-    management: list[str]
+    management: list[OperationSpec]
     period_s: float
 
 
@@ -158,6 +161,8 @@ class Feedback:
     holding: dict[str, dict[str, float]] = field(default_factory=dict)
     # Per resource: controller's current joint reference for smooth mid-motion handoffs.
     references: dict[str, JointReference] = field(default_factory=dict)
+    # Live kinematic transforms (parent -> child) in this reading.
+    transforms: list[FrameTransform] = field(default_factory=list)
     # Host time the backend did not turn into execution time, in total for the current world.
     lag_s: float | None = None
 
@@ -309,6 +314,7 @@ class _Management:
     operation: Operation
     result: Future[dict[str, Any]]
     deadline: float | None
+    scope: Literal["live", "context_reset"] = "context_reset"
 
 
 def _ns(seconds: float) -> str:
@@ -414,6 +420,14 @@ class Runtime:
             self._feedback = self._read_backend()
             self._feedback_time = now
             self._state_sequence += 1
+            self._history.record_tick(
+                context_id=self.context_id,
+                execution_time_s=self._feedback.execution_time_s,
+                now=now,
+                samples=self._feedback.samples,
+                holding=self._feedback.holding,
+                transforms=self._feedback.transforms,
+            )
 
             self._settle_resources(now)
             self._progress_goals(now)
@@ -499,6 +513,11 @@ class Runtime:
                 epoch=self.boot_id,
                 description="runtime clock for issue times, sessions, wall deadlines, and stream freshness",
             )
+            frames = list(
+                dict.fromkeys(
+                    [*facts.frames, *(name for tf in self._feedback.transforms for name in (tf.parent, tf.child))]
+                )
+            )
             return RobotDescription(
                 robot_id=self.robot_id,
                 boot_id=self.boot_id,
@@ -509,12 +528,12 @@ class Runtime:
                 mode=facts.mode,
                 clock_mode=facts.clock_mode,
                 clocks=[host_clock, *facts.clocks],
-                frames=facts.frames,
+                frames=frames,
                 sensors=facts.sensors,
                 resources=self._resource_statuses(),
                 profiles=[self._availability(binding) for binding in facts.bindings],
                 concurrent_groups=facts.concurrent,
-                management=facts.management,
+                management=[op.name for op in facts.management],
                 session=SessionStatus(
                     held=session is not None,
                     principal=session.public.principal if session else None,
@@ -609,6 +628,10 @@ class Runtime:
         with self._lock:
             return self._history.events(after)
 
+    def ticks(self, after: int = 0, limit: int = 2000) -> TickBatch:
+        with self._lock:
+            return self._history.ticks(after=after, limit=limit).model_copy(deep=True)
+
     def _resource_statuses(self) -> list[ResourceStatus]:
         """Snapshot every resource with its derived queue of accepted-but-waiting goals."""
         queued: dict[str, list[str]] = {rid: [] for rid in self._resources}
@@ -629,6 +652,7 @@ class Runtime:
             samples=self._feedback.samples,
             resources=self._resource_statuses(),
             images=images,
+            transforms=self._feedback.transforms,
         )
 
     # ------------------------------------------------------------------
@@ -1566,7 +1590,13 @@ class Runtime:
                             record, _Ending("failed", verdict.error, verdict.detail, verdict.measurements), now
                         )
                         continue
-                    if status.phase != "done":
+                    controller_settled = (
+                        not self._backend.reports_goal_samples
+                        and status.phase == "finishing"
+                        and verdict is not None
+                        and verdict.phase == "done"
+                    )
+                    if status.phase != "done" and not controller_settled:
                         goal.state = status.phase
                         continue
                     if verdict is None or verdict.phase != "done":
@@ -2157,12 +2187,13 @@ class Runtime:
                 now = self._clock.now()
                 self._expire(now)
                 self._check_context(request.context_id)
-                if request.operation not in self._facts.management:
+                supported = [op.name for op in self._facts.management]
+                if request.operation not in supported:
                     raise RobotError(
                         "unsupported_operation",
                         f"{request.operation} is not available on this robot",
                         operation=request.operation,
-                        supported=self._facts.management,
+                        supported=supported,
                     )
                 operation = self._new_operation(request.operation, principal, now)
                 # Journalled before it is kept: a request the journal refuses leaves no operation behind.
@@ -2220,7 +2251,13 @@ class Runtime:
                 self._finish_operation(operation, now, "backend_error", "the management command timed out in the queue")
             else:
                 try:
-                    self._complete_transition(operation, now, result.result(), reset_resources=False)
+                    self._complete_transition(
+                        operation,
+                        now,
+                        result.result(),
+                        reset_resources=False,
+                        rotate_context=pending.scope == "context_reset",
+                    )
                 except RobotError as error:
                     self._finish_operation(operation, now, error.code, error.message)
                 except Exception as error:
@@ -2232,10 +2269,13 @@ class Runtime:
             try:
                 # An operation queued behind one that changed the context was not addressed to the new one.
                 self._check_context(operation.context_id)
-                if operation.kind == "recover":
+                spec = next((op for op in self._facts.management if op.name == operation.kind), None)
+                if spec is None:
+                    raise RobotError("unsupported_operation", f"{operation.kind} is no longer available on this robot")
+                if spec.name == "recover":
                     self._start_recovery(operation, request, now)
                 else:
-                    self._transition(operation, request, now)
+                    self._transition(operation, request, now, scope=spec.scope)
             except RobotError as error:
                 self._finish_operation(operation, now, error.code, error.message)
             except Exception as error:
@@ -2257,29 +2297,52 @@ class Runtime:
         self._awaited[operation.operation_id] = faulted
         operation.outcome = {"recovering": faulted}
 
-    def _transition(self, operation: Operation, request: ManagementRequest, now: float) -> None:
-        """A barrier such as world reset: end everything, change the world, start a new context."""
+    def _transition(
+        self,
+        operation: Operation,
+        request: ManagementRequest,
+        now: float,
+        *,
+        scope: Literal["live", "context_reset"],
+    ) -> None:
+        """End active motion and run a management operation; rotate context only for context_reset."""
+        active_resources: set[str] = set()
         for record in self._goals.values():
             if record.goal.state not in TERMINAL_GOAL_STATES:
+                active_resources.update(record.goal.contract.resources)
                 self._finish_goal(
                     record, "interrupted", operation.kind, now, detail="interrupted by a management operation"
                 )
         for stream in self._streams.values():
             if stream.stream.state != "closed":
+                active_resources.update(stream.stream.resources)
                 self._close_stream(stream, "interrupted", now, operation.kind)
         for operation_id in list(self._awaited):
             self._finish_operation(self._operations[operation_id], now, "interrupted", f"overtaken by {operation.kind}")
         self._awaited.clear()
-        # Queue the fallback first: if the backend refuses the transition, this tick still stops old motion.
-        self._begin_stop(list(self._resources), now)
+        if scope == "context_reset":
+            # Queue the fallback first: if the backend refuses the transition, this tick still stops old motion.
+            self._begin_stop(list(self._resources), now)
+        elif active_resources:
+            # Stop active controllers immediately before a live op (e.g. torque.on) so old motion cannot keep running.
+            self._begin_stop(sorted(active_resources), now)
+            self._dispatch_stops()
         outcome = self._backend.manage(operation.kind, request.parameters)
         if isinstance(outcome, Future):
-            self._transition_in_progress = _Management(operation, outcome, now + 60.0)
+            self._transition_in_progress = _Management(operation, outcome, now + 60.0, scope=scope)
         else:
-            self._complete_transition(operation, now, outcome, reset_resources=True)
+            self._complete_transition(
+                operation, now, outcome, reset_resources=True, rotate_context=(scope == "context_reset")
+            )
 
     def _complete_transition(
-        self, operation: Operation, now: float, outcome: dict[str, Any], *, reset_resources: bool
+        self,
+        operation: Operation,
+        now: float,
+        outcome: dict[str, Any],
+        *,
+        reset_resources: bool,
+        rotate_context: bool = True,
     ) -> None:
         self._facts = self._backend.describe()
         if reset_resources:
@@ -2293,8 +2356,9 @@ class Runtime:
                 status.fault, status.retained = (None if measured else "feedback_invalid"), None
                 resource.deadline = resource.commanded_at = None
             self._set_holding(r for r in self._resources.values() if r.status.condition == "ready")
-        self._change_context(operation.kind, now)
-        operation.new_context_id = self.context_id
+        if rotate_context:
+            self._change_context(operation.kind, now)
+            operation.new_context_id = self.context_id
         self._finish_operation(operation, now, None, None, outcome)
 
     def _progress_operations(self, now: float) -> None:

@@ -21,6 +21,7 @@ from homunculus.models import (
     ClockInfo,
     JointLimit,
     JointTrajectoryLimits,
+    OperationSpec,
     ProfileBinding,
     Sample,
     SensorInfo,
@@ -99,7 +100,7 @@ class Lift(Backend):
                 )
             ],
             concurrent=[],
-            management=["recover"],
+            management=[OperationSpec(name="recover", scope="live")],
             period_s=0.01,
         )
 
