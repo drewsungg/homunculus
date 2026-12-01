@@ -71,6 +71,7 @@ BUILT_IN = {
     "fake": "homunculus.backends.fake:robots",
     "mujoco": "homunculus.backends.mujoco:robots",
     "task": "homunculus.backends.task:robots",
+    "so101_real": "homunculus.backends.so101_real:robots",
 }
 BACKEND_ENTRY_POINTS = "homunculus.backends"
 
