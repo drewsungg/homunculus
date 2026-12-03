@@ -406,7 +406,7 @@ def ffmpeg_camera_command(ffmpeg: str, device: str, width: int, height: int, fps
         "-f",
         "mjpeg",
         "-q:v",
-        "4",
+        "2",
         "-",
     ]
 
@@ -484,7 +484,7 @@ def robots(
     camera: str = "USB2.0_CAM1",
     camera_rotate: str = "0",
     width: str = "1280",
-    height: str = "720",
+    height: str = "960",
     fps: str = "30",
     robot_id: str = "lite6-real",
     calibration: str = "",
@@ -831,7 +831,7 @@ class Lite6RealBackend(Backend):
                         f"{self._camera.width}x{self._camera.height} RGB as JPEG from USB wrist camera "
                         f"{self._camera.device!r}, turned {self._camera_rotate} deg clockwise ({cam_cal})"
                     ),
-                    video_fps=VIDEO_FPS,
+                    video_fps=float(getattr(self._camera, "fps", VIDEO_FPS)),
                 )
             )
         management = [OperationSpec(name="recover", scope="live"), OperationSpec(name="motion.enable", scope="live")]
