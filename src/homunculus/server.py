@@ -72,6 +72,7 @@ BUILT_IN = {
     "mujoco": "homunculus.backends.mujoco:robots",
     "task": "homunculus.backends.task:robots",
     "so101_real": "homunculus.backends.so101_real:robots",
+    "lite6_real": "homunculus.backends.lite6_real:robots",
 }
 BACKEND_ENTRY_POINTS = "homunculus.backends"
 

@@ -16,6 +16,8 @@ dependencies = [
 # mujoco-menagerie downloads each rig's robot. It is pinned to one version because each version carries one
 # revision of every robot, and the rigs were checked against that one. Pillow encodes JPEG.
 mujoco = ["mujoco>=3.2", "mujoco-menagerie==2026.11.3", "pillow>=10"]
+# Needed only for the physical UFactory Lite 6 backend (`--backend lite6_real`): UFactory's official SDK.
+lite6 = ["xarm-python-sdk>=1.18"]
 
 [project.scripts]
 homunculus = "homunculus.cli:main"

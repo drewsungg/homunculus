@@ -114,6 +114,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+lite6 = [
+    { name = "xarm-python-sdk" },
+]
 mujoco = [
     { name = "mujoco" },
     { name = "mujoco-menagerie" },
@@ -136,8 +139,9 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'mujoco'", specifier = ">=10" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "uvicorn", specifier = ">=0.30" },
+    { name = "xarm-python-sdk", marker = "extra == 'lite6'", specifier = ">=1.18" },
 ]
-provides-extras = ["mujoco"]
+provides-extras = ["lite6", "mujoco"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -567,4 +571,13 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/f9/53/8f37a3943517bba77fc86f7c4162c455018c5b6d760c5e9c9a11de9e37f7/websockets-17.4-cp315-cp315t-win_amd64.whl", hash = "sha256:6e6558efbb256b532c9f06a21ba42bcac729718e365c505819f181f25e5c0eca", size = 219195, upload-time = "2026-10-30T15:10:12.336Z" },
     { url = "https://files.pythonhosted.org/packages/69/35/cf33cba7248fcd80cfe5911ffe67aa2637f50c2bfaada123b1e9d2aeca90/websockets-17.4-cp315-cp315t-win_arm64.whl", hash = "sha256:fcac44d917672ad6257ad64b80b5168306f168a78cab5c0612e4c699caed18cf", size = 219117, upload-time = "2026-10-30T15:10:13.771Z" },
     { url = "https://files.pythonhosted.org/packages/eb/27/9db924cb0dbf22eade78d98fbae77790f9bf6bc729e6ab29aef9d68e4156/websockets-17.4-py3-none-any.whl", hash = "sha256:c6bd2c9781915592b209160d0f017d4c7c82ad53075e6b0c24d2a89299e7f9e9", size = 212900, upload-time = "2026-10-30T15:10:34.482Z" },
+]
+
+[[package]]
+name = "xarm-python-sdk"
+version = "1.18.11"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/98/71/ade90f3abaea3d4f50623024b31c61a56f7fcab90120b1cec0e196f0eb90/xarm_python_sdk-1.18.11.tar.gz", hash = "sha256:141a327f56748e9e28c2e860b13f82329c064f966eb240f011d3cf68db25e719", size = 234442, upload-time = "2026-11-27T02:39:30.823Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/48/b6/d9d629c78b5e7f1df2a1cd65db1a2344244436a1fb1322c5426f7764f3e7/xarm_python_sdk-1.18.11-py3-none-any.whl", hash = "sha256:33b7103fc4e0419a96f6f764087ed2f11b42b1c92dbc29572f638c5c6bbe1b0b", size = 193676, upload-time = "2026-11-27T02:39:29.673Z" },
 ]
