@@ -387,8 +387,13 @@ class _FFmpegCamera:
 _ROTATE_FILTERS = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}
 
 
-def ffmpeg_camera_command(ffmpeg: str, device: str, width: int, height: int, fps: int, rotate: int) -> list[str]:
-    rotation = ["-vf", _ROTATE_FILTERS[rotate]] if rotate else []
+def ffmpeg_camera_command(
+    ffmpeg: str, device: str, width: int, height: int, fps: int, rotate: int, trim_bottom: int = 0
+) -> list[str]:
+    # The B0454 sends a corrupt (solid green) last row in its 4:3 modes, so the bottom rows can be cut
+    # before the image is turned.
+    filters = ([f"crop=iw:ih-{trim_bottom}:0:0"] if trim_bottom else []) + ([_ROTATE_FILTERS[rotate]] if rotate else [])
+    rotation = ["-vf", ",".join(filters)] if filters else []
     return [
         ffmpeg,
         "-hide_banner",
@@ -413,7 +418,7 @@ def ffmpeg_camera_command(ffmpeg: str, device: str, width: int, height: int, fps
 
 @contextlib.contextmanager
 def _open_ffmpeg_camera(
-    device: str, width: int, height: int, fps: int, rotate: int, clock: Clock
+    device: str, width: int, height: int, fps: int, rotate: int, clock: Clock, trim_bottom: int = 0
 ) -> Iterator[_FFmpegCamera]:
     """Scope the ffmpeg subprocess and reader thread strictly to a `with` block."""
     if sys.platform != "darwin":
@@ -421,8 +426,9 @@ def _open_ffmpeg_camera(
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise StartupError("ffmpeg is required for the Lite 6 wrist camera (install with `brew install ffmpeg`)")
-    cmd = ffmpeg_camera_command(ffmpeg, device, width, height, fps, rotate)
-    out_w, out_h = (height, width) if rotate in (90, 270) else (width, height)
+    cmd = ffmpeg_camera_command(ffmpeg, device, width, height, fps, rotate, trim_bottom)
+    kept_h = height - trim_bottom
+    out_w, out_h = (kept_h, width) if rotate in (90, 270) else (width, kept_h)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     try:
         cam = _FFmpegCamera(device, out_w, out_h, fps, clock, proc)
@@ -483,6 +489,7 @@ def robots(
     interface: str = "auto",
     camera: str = "USB2.0_CAM1",
     camera_rotate: str = "0",
+    trim_bottom: str = "4",
     width: str = "1280",
     height: str = "960",
     fps: str = "30",
@@ -506,6 +513,7 @@ def robots(
         "max_tcp_speed": _parse_float_arg("max_tcp_speed", max_tcp_speed, low=0.005, high=0.5),
         "max_tcp_acc": _parse_float_arg("max_tcp_acc", max_tcp_acc, low=0.05, high=5.0),
     }
+    trim = _parse_int_arg("trim_bottom", trim_bottom, low=0, high=64)
     width_int = _parse_int_arg("width", width, low=64, high=4096)
     height_int = _parse_int_arg("height", height, low=64, high=4096)
     fps_int = _parse_int_arg("fps", fps, low=1, high=120)
@@ -515,7 +523,7 @@ def robots(
     with contextlib.ExitStack() as stack:
         arm = stack.enter_context(_open_xarm(ip.strip(), _pick_interface(ip.strip(), interface.strip())))
         cam = (
-            stack.enter_context(_open_ffmpeg_camera(cam_name, width_int, height_int, fps_int, rotate, clock))
+            stack.enter_context(_open_ffmpeg_camera(cam_name, width_int, height_int, fps_int, rotate, clock, trim))
             if cam_name is not None
             else None
         )

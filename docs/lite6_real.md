@@ -43,6 +43,7 @@ Supported `--backend-arg` options (out-of-range values fail startup immediately)
 | `ip` | `192.168.1.194` | Controller address |
 | `interface` | `auto` | Network interface to pin the controller connection to (macOS), e.g. `en13`. `auto` pins only when two interfaces share the arm's subnet (Wi-Fi and the robot cable both on 192.168.1.x) and picks the one that reaches port 502. `none` leaves routing to the OS |
 | `camera` | `USB2.0_CAM1` | AVFoundation device name, or `none` |
+| `trim_bottom` | `4` | Rows cut off the bottom of each frame before turning it; the B0454 sends a corrupt green last row in 4:3 modes |
 | `camera_rotate` | `0` | `0`, `90`, `180` or `270`, clockwise, applied by ffmpeg. 90 and 270 swap width and height |
 | `width`, `height`, `fps` | `1280`, `960`, `30` | Capture format, before rotation. 1280x960 is the sensor's full 4:3 field; 16:9 modes such as 1280x720 crop the top and bottom. Live video runs at `fps` |
 | `robot_id` | `lite6-real` | Target name |

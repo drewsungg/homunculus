@@ -615,6 +615,8 @@ def test_ffmpeg_rotation_filters() -> None:
         cmd = ffmpeg_camera_command("ffmpeg", "USB2.0_CAM1", 1280, 720, 30, rotate)
         assert cmd[cmd.index("-vf") + 1] == expected
         assert cmd.index("-vf") > cmd.index("-i")
+    cmd = ffmpeg_camera_command("ffmpeg", "USB2.0_CAM1", 1280, 960, 30, 180, trim_bottom=4)
+    assert cmd[cmd.index("-vf") + 1] == "crop=iw:ih-4:0:0,hflip,vflip"
 
 
 @pytest.mark.parametrize(
