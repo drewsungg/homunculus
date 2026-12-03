@@ -41,6 +41,7 @@ import logging
 import math
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -190,23 +191,106 @@ class _CameraSource(Protocol):
     def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]: ...
 
 
+# macOS IP_BOUND_IF: pins a socket to one network interface whatever the routing table says.
+_IP_BOUND_IF = 25
+
+
+def _ifconfig_ipv4() -> list[tuple[str, int, int]]:
+    """(interface, address, netmask) for every IPv4 address `ifconfig` lists."""
+    try:
+        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5, check=True).stdout
+    except OSError, subprocess.SubprocessError:
+        return []
+    found: list[tuple[str, int, int]] = []
+    name = ""
+    for line in out.splitlines():
+        if line and not line[0].isspace():
+            name = line.split(":", 1)[0]
+            continue
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == "inet" and parts[2] == "netmask":
+            addr = int.from_bytes(socket.inet_aton(parts[1]), "big")
+            found.append((name, addr, int(parts[3], 16)))
+    return found
+
+
+def _reaches(interface: str, ip: str, timeout_s: float = 1.0) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.IPPROTO_IP, _IP_BOUND_IF, socket.if_nametoindex(interface))
+        probe.settimeout(timeout_s)
+        try:
+            probe.connect((ip, 502))
+        except OSError:
+            return False
+        return True
+
+
+def _pick_interface(ip: str, requested: str) -> str | None:
+    """The interface to pin the controller connection to, or None to leave routing to the OS.
+
+    Pinning matters when two interfaces share the arm's subnet (Wi-Fi and the robot cable both on
+    192.168.1.x): the OS then sends everything for that subnet out of the primary one, Wi-Fi.
+    """
+    if requested in ("none", "off"):
+        return None
+    if sys.platform != "darwin":
+        if requested != "auto":
+            raise StartupError("lite6_real backend option interface= only works on macOS")
+        return None
+    if requested != "auto":
+        try:
+            socket.if_nametoindex(requested)
+        except OSError:
+            raise StartupError(
+                f"lite6_real backend option interface={requested!r}: no such network interface"
+            ) from None
+        return requested
+    target = int.from_bytes(socket.inet_aton(ip), "big")
+    candidates = [name for name, addr, mask in _ifconfig_ipv4() if mask and addr & mask == target & mask]
+    if len(candidates) < 2:
+        return None
+    return next((name for name in candidates if _reaches(name, ip)), None)
+
+
+class _BoundSocketModule:
+    """Stands in for the `socket` module inside the SDK so every IPv4 TCP socket it opens is pinned."""
+
+    def __init__(self, interface: str) -> None:
+        self._index = socket.if_nametoindex(interface)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(socket, name)
+
+    def socket(self, family: int = socket.AF_INET, type: int = socket.SOCK_STREAM, *args: Any) -> socket.socket:
+        sock = socket.socket(family, type, *args)
+        if family == socket.AF_INET:
+            sock.setsockopt(socket.IPPROTO_IP, _IP_BOUND_IF, self._index)
+        return sock
+
+
 @contextlib.contextmanager
-def _open_xarm(ip: str) -> Iterator[XArmLike]:
+def _open_xarm(ip: str, interface: str | None = None) -> Iterator[XArmLike]:
     """Connect with the official SDK, check it is a Lite 6, and disconnect when the block ends."""
     try:
         with warnings.catch_warnings():
             # The SDK has invalid escape sequences that Python 3.12+ warns about while compiling it.
             warnings.simplefilter("ignore", SyntaxWarning)
+            from xarm.core.comm import socket_port
             from xarm.wrapper import XArmAPI
     except ImportError:
         raise StartupError(
             "lite6_real needs UFactory's xarm-python-sdk: install homunculus with the [lite6] extra, "
             'for example `uv tool install --python 3.15 "homunculus[lite6] @ ..."`'
         ) from None
+    if interface is not None:
+        socket_port.socket = _BoundSocketModule(interface)
+    via = f" over {interface}" if interface else ""
     try:
         arm = XArmAPI(ip, is_radian=True)
     except Exception as error:
-        raise StartupError(f"cannot connect to the Lite 6 controller at {ip}:502: {error}") from None
+        raise StartupError(f"cannot connect to the Lite 6 controller at {ip}:502{via}: {error}") from None
+    if not arm.connected:
+        raise StartupError(f"cannot connect to the Lite 6 controller at {ip}:502{via}")
     try:
         if arm.device_type != LITE6_DEVICE_TYPE or arm.axis != 6:
             raise StartupError(
@@ -396,6 +480,7 @@ def _parse_float_arg(name: str, raw: str, *, low: float, high: float) -> float:
 
 def robots(
     ip: str = "192.168.1.194",
+    interface: str = "auto",
     camera: str = "USB2.0_CAM1",
     camera_rotate: str = "0",
     width: str = "1280",
@@ -428,7 +513,7 @@ def robots(
     cal_path = Path(calibration).expanduser().resolve() if calibration.strip() else None
     clock = SystemClock()
     with contextlib.ExitStack() as stack:
-        arm = stack.enter_context(_open_xarm(ip.strip()))
+        arm = stack.enter_context(_open_xarm(ip.strip(), _pick_interface(ip.strip(), interface.strip())))
         cam = (
             stack.enter_context(_open_ffmpeg_camera(cam_name, width_int, height_int, fps_int, rotate, clock))
             if cam_name is not None

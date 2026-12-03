@@ -41,6 +41,7 @@ Supported `--backend-arg` options (out-of-range values fail startup immediately)
 | Option | Default | Notes |
 | --- | --- | --- |
 | `ip` | `192.168.1.194` | Controller address |
+| `interface` | `auto` | Network interface to pin the controller connection to (macOS), e.g. `en13`. `auto` pins only when two interfaces share the arm's subnet (Wi-Fi and the robot cable both on 192.168.1.x) and picks the one that reaches port 502. `none` leaves routing to the OS |
 | `camera` | `USB2.0_CAM1` | AVFoundation device name, or `none` |
 | `camera_rotate` | `0` | `0`, `90`, `180` or `270`, clockwise, applied by ffmpeg. 90 and 270 swap width and height |
 | `width`, `height`, `fps` | `1280`, `720`, `30` | Capture format, before rotation |
