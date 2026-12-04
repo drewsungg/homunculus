@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from conftest import CLIENT, OPERATOR, ManualClock, serving
 from PIL import Image
@@ -17,13 +18,11 @@ from PIL import Image
 from homunculus.backends import lite6_real
 from homunculus.backends.lite6_real import (
     _CUBIC_K,
-    _QUINTIC_K,
     JOINT_RANGES,
     JOINTS,
     Lite6RealBackend,
     ffmpeg_camera_command,
     rpy_to_xyzw,
-    trapezoid_for,
     xyzw_to_rpy,
 )
 from homunculus.cli import main as cli_main
@@ -36,14 +35,17 @@ from homunculus.models import (
     JointTrajectoryGoal,
     ManagementRequest,
     RobotCalibration,
+    RobotError,
     ServiceLimits,
     SessionOpen,
+    ToolPoseDelta,
     ToolPoseGoal,
     TrajectoryPoint,
 )
+from homunculus.profiles import Trapezoid
 from homunculus.runtime import Clock, Runtime, StartupError, SystemClock
 from homunculus.server import BUILT_IN, Service
-from homunculus.smooth import JointSmoothGoal
+from homunculus.smooth import MODE0_SMOOTH_SHAPE, JointSmoothGoal
 
 # Read-only calls. Everything else the fake records as a write to the controller.
 _READS = {"get_version", "get_state", "get_err_warn_code", "get_servo_angle", "get_position", "get_inverse_kinematics"}
@@ -199,17 +201,24 @@ class FakeXArm:
         self.warn_code = 0
         return 0
 
-    def open_lite6_gripper(self) -> int:
-        self._write("open_lite6_gripper")
+    def open_lite6_gripper(self, sync: bool = True) -> int:
+        self._write("open_lite6_gripper", sync=sync)
         return 0
 
-    def close_lite6_gripper(self) -> int:
-        self._write("close_lite6_gripper")
+    def close_lite6_gripper(self, sync: bool = True) -> int:
+        self._write("close_lite6_gripper", sync=sync)
         return 0
 
-    def stop_lite6_gripper(self) -> int:
-        self._write("stop_lite6_gripper")
+    def stop_lite6_gripper(self, sync: bool = True) -> int:
+        self._write("stop_lite6_gripper", sync=sync)
         return 0
+
+    @property
+    def connected(self) -> bool:
+        return not self.disconnected
+
+    def connect(self) -> None:
+        self.disconnected = False
 
     def disconnect(self) -> None:
         self.disconnected = True
@@ -532,6 +541,232 @@ def test_gripper_lite_reports_commanded_state_only(tmp_path: Path) -> None:
             backend.manage("gripper.open", {})
 
 
+def test_gripper_pulse_and_stop_both_drop_tool_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = ManualClock()
+    arm = FakeXArm(clock)
+    with (
+        Journal(tmp_path / "j.sqlite", "boot") as journal,
+        Lite6RealBackend(clock, arm, gripper_pulse_s=0.9) as backend,
+        Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock) as runtime,
+    ):
+        backend.manage("gripper.close", {})
+        clock.t += 0.89
+        assert backend.advance().samples["arm"].values["gripper_lite"]["commanded"] == "closed"
+        clock.t += 0.02
+        assert backend.advance().samples["arm"].values["gripper_lite"]["commanded"] == "stopped"
+        assert arm.writes[-1] == ("stop_lite6_gripper", {"sync": False})
+
+        ctx = runtime.describe().context_id
+        backend.manage("gripper.close", {})
+        pending = runtime.manage(
+            OPERATOR, ManagementRequest(request_id="open", context_id=ctx, operation="gripper.open")
+        )
+        stop = runtime.stop(CLIENT, Authority(context_id="stale", session_id="old-session"))
+        _run(runtime, clock, journal, lambda: runtime.operation(stop.operation_id).state != "running")
+        assert runtime.operation(stop.operation_id).state == "succeeded"
+        assert runtime.operation(pending.operation_id).reason == "stopped"
+        assert "open_lite6_gripper" not in arm.write_names()
+        assert arm.writes[-1] == ("stop_lite6_gripper", {"sync": False})
+
+        backend.manage("motion.enable", {})
+        backend.manage("gripper.close", {})
+        with monkeypatch.context() as patch:
+            patch.setattr(arm, "set_state", lambda **_: 1)
+            with pytest.raises(RobotError, match=r"refused set_state\(4\)") as error:
+                backend.stop(["arm"])
+            assert error.value.details == {"sdk_code": 1}
+            assert arm.writes[-1] == ("stop_lite6_gripper", {"sync": False})
+
+
+def test_boot_fault_and_motor_power_loss_recover_before_enabling(tmp_path: Path) -> None:
+    clock = ManualClock()
+    arm = FakeXArm(clock)
+    arm.error_code = 2
+    with (
+        Journal(tmp_path / "j.sqlite", "boot") as journal,
+        Lite6RealBackend(clock, arm) as backend,
+        Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock) as runtime,
+    ):
+        def manage(name: str, ident: str):
+            ctx = runtime.describe().context_id
+            op = runtime.manage(OPERATOR, ManagementRequest(request_id=ident, context_id=ctx, operation=name))
+            _run(runtime, clock, journal, lambda: runtime.operation(op.operation_id).state != "running")
+            return runtime.operation(op.operation_id)
+
+        assert not runtime.observe().samples["arm"].valid
+        assert manage("recover", "boot-fault").outcome == {"recovered": ["arm"]}
+        assert manage("motion.enable", "enable-first").state == "succeeded"
+        arm.state, arm.error_code, arm.motion_enabled = 4, 2, False
+        runtime.tick()
+        assert manage("recover", "second-fault").outcome == {"recovered": ["arm"]}
+        assert manage("motion.enable", "enable-again").state == "succeeded"
+        assert arm.motion_enabled and arm.state == 2
+        assert arm.write_names().count("motion_enable") == 2
+
+
+def test_reconnect_invalidates_session_and_requires_recovery(tmp_path: Path) -> None:
+    clock = ManualClock()
+    arm = FakeXArm(clock)
+    with (
+        Journal(tmp_path / "j.sqlite", "boot") as journal,
+        Lite6RealBackend(clock, arm) as backend,
+        Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock) as runtime,
+    ):
+        old = runtime.describe().context_id
+        runtime.open_session(CLIENT, SessionOpen(request_id="old", context_id=old))
+        arm.disconnect()
+        runtime.tick()
+        assert not runtime.observe().samples["arm"].valid
+        clock.t += 3.1
+        runtime.tick()
+        backend._reconnect.result(timeout=2)
+        runtime.tick()
+        new = runtime.describe().context_id
+        assert new != old and not runtime.observe().samples["arm"].valid
+        assert not runtime.describe().session.held
+        op = runtime.manage(OPERATOR, ManagementRequest(request_id="recover", context_id=new, operation="recover"))
+        _run(runtime, clock, journal, lambda: runtime.operation(op.operation_id).state != "running")
+        assert runtime.operation(op.operation_id).outcome == {"recovered": ["arm"]}
+        assert runtime.observe().samples["arm"].valid
+        assert "motion_enable" not in arm.write_names()
+
+
+def test_long_motion_deadline_and_relative_goal_are_resolved_from_feedback(tmp_path: Path) -> None:
+    clock = ManualClock()
+    arm = FakeXArm(clock)
+    with (
+        Journal(tmp_path / "j.sqlite", "boot") as journal,
+        Lite6RealBackend(clock, arm) as backend,
+        Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock) as runtime,
+    ):
+        ctx = runtime.describe().context_id
+        session = runtime.open_session(CLIENT, SessionOpen(request_id="session", context_id=ctx))
+        request = GoalSubmit(
+            request_id="slow", session_id=session.session_id, context_id=ctx,
+            action=JointSmoothGoal(profile="joints.smooth/1", target="arm", delta_positions={"joint2": 0.1},
+                                   min_duration_s=34.7),
+        )
+        with pytest.raises(RobotError, match="max_execution_s=30") as error:
+            runtime.submit_goal(CLIENT, request.model_copy(update={"max_execution_s": 30.0}))
+        assert error.value.code == "limit_exceeded"
+        goal = runtime.submit_goal(CLIENT, request)
+        assert goal.contract.max_execution_s == pytest.approx(41.7)
+        _run(runtime, clock, journal, _finished(runtime, goal.goal_id), steps=850)
+        assert runtime.goal(goal.goal_id).state == "succeeded"
+        assert arm.angles[1] == pytest.approx(0.4)
+
+        request = request.model_copy(update={"request_id": "tool-delta", "action": ToolPoseGoal(
+            profile="tool.pose.linear/1", target="arm", delta_pose=ToolPoseDelta(position_m=[0.01, 0.0, 0.0]),
+        )})
+        goal = runtime.submit_goal(CLIENT, request)
+        _run(runtime, clock, journal, _finished(runtime, goal.goal_id))
+        assert runtime.goal(goal.goal_id).state == "succeeded"
+        assert arm.pose[0] == pytest.approx(211.5)
+
+
+def test_rotation_only_goal_uses_motion_speed_and_settles(tmp_path: Path) -> None:
+    clock = ManualClock()
+    arm = FakeXArm(clock)
+    with (
+        Journal(tmp_path / "j.sqlite", "boot") as journal,
+        Lite6RealBackend(clock, arm) as backend,
+        Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock) as runtime,
+    ):
+        ctx = runtime.describe().context_id
+        session = runtime.open_session(CLIENT, SessionOpen(request_id="session", context_id=ctx))
+        orientation = rpy_to_xyzw(math.pi, 0.0, math.radians(60.5))
+        goal = runtime.submit_goal(CLIENT, GoalSubmit(
+            request_id="turn", session_id=session.session_id, context_id=ctx,
+            action=ToolPoseGoal(profile="tool.pose.linear/1", target="arm", position_m=[0.2015, 0.0, 0.1405],
+                                orientation_xyzw=orientation, speed_m_s=0.005),
+        ))
+        _run(runtime, clock, journal, _finished(runtime, goal.goal_id))
+        command = next(data for name, data in arm.writes if name == "set_position")
+        assert 70.0 < command["speed"] <= 100.0
+        assert runtime.goal(goal.goal_id).state == "succeeded"
+        assert arm.pose[5] == pytest.approx(math.radians(60.5))
+
+
+def test_camera_waits_for_a_consumer_and_recovers_from_a_stalled_subprocess(tmp_path: Path) -> None:
+    clock = ManualClock()
+    started = tmp_path / "starts"
+    command = [sys.executable, "-c", '''
+import threading, sys
+from pathlib import Path
+with Path(sys.argv[1]).open("ab") as count:
+    count.write(b"1")
+sys.stdout.buffer.write(bytes.fromhex("ffd8ffd9"))
+sys.stdout.flush()
+threading.Event().wait()
+''', str(started)]
+    with lite6_real._FFmpegCamera("fake", 64, 48, 30, clock, command) as camera:
+        assert not started.exists()
+        assert camera.latest() == (bytes.fromhex("ffd8ffd9"), clock.t)
+        with camera._condition:
+            clock.t += 2.1
+            with pytest.raises(RobotError, match="fresh frames"):
+                camera.latest()
+        assert camera.latest()[1] == clock.t
+        assert started.read_bytes() == b"11"
+        clock.t += 2.1
+        with camera._condition:
+            assert camera._condition.wait_for(lambda: camera._latest is None, timeout=1.0)
+
+
+def test_lite6_can_queue_blended_waypoints(tmp_path: Path) -> None:
+    clock = ManualClock()
+    arm = FakeXArm(clock)
+    with (
+        Journal(tmp_path / "j.sqlite", "boot") as journal,
+        Lite6RealBackend(clock, arm) as backend,
+        Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock) as runtime,
+    ):
+        ctx = runtime.describe().context_id
+        session = runtime.open_session(CLIENT, SessionOpen(request_id="session", context_id=ctx))
+        action = JointTrajectoryGoal(
+            profile="joints.trajectory/1", target="arm", joints=["joint1"], blend_radius_rad=0.02,
+            points=[TrajectoryPoint(time_s=1.0, positions=[0.1], velocities=[0.1]),
+                    TrajectoryPoint(time_s=2.0, positions=[0.2], velocities=[0.0])],
+        )
+        goal = runtime.submit_goal(CLIENT, GoalSubmit(
+            request_id="blend", session_id=session.session_id, context_id=ctx, action=action,
+        ))
+        _run(runtime, clock, journal, lambda: runtime.goal(goal.goal_id).state == "executing")
+        sent = [data for name, data in arm.writes if name == "set_servo_angle"]
+        assert [(move["angle"][0], move["radius"]) for move in sent] == [(0.1, 0.02), (0.2, None)]
+
+
+def test_http_wait_takeover_and_stop_with_stale_authority(tmp_path: Path) -> None:
+    clock = SystemClock()
+    arm = FakeXArm(clock)
+    with Journal(tmp_path / "j.sqlite", "boot") as journal, Lite6RealBackend(clock, arm) as backend:
+        runtime = Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock)
+        service = Service({"lite6-real": runtime}, {"client-token": CLIENT}, "boot", ServiceLimits())
+        with serving(service) as url, httpx.Client(
+            base_url=f"{url}/v1/robots/lite6-real", headers={"Authorization": "Bearer client-token"},
+        ) as client:
+            ctx = runtime.describe().context_id
+            old = client.post("sessions", json={"request_id": "old", "context_id": ctx}).raise_for_status().json()
+            new = client.post("sessions", json={
+                "request_id": "takeover", "context_id": ctx, "takeover": True,
+            }).raise_for_status().json()
+            assert old["session_id"] != new["session_id"]
+            accepted = client.post("goals", json={
+                "request_id": "move", "context_id": ctx, "session_id": new["session_id"],
+                "action": {"profile": "joints.smooth/1", "target": "arm", "positions": {"joint1": 0.4}},
+            }).raise_for_status().json()
+            path = f"goals/{accepted['goal_id']}"
+            goal = client.get(path, params={"after_state": "accepted", "wait_s": 2}).raise_for_status().json()
+            assert goal["state"] == "executing"
+            stop = client.post("stop", json={"context_id": "stale", "session_id": old["session_id"]})
+            assert stop.status_code == 202
+            op = client.get(f"operations/{stop.json()['operation_id']}", params={
+                "after_state": "running", "wait_s": 2,
+            }).raise_for_status().json()
+            assert op["state"] == "succeeded"
+            assert client.get(path).raise_for_status().json()["state"] == "cancelled"
+
+
 def test_teardown_stops_an_enabled_arm_before_disconnecting(caplog: pytest.LogCaptureFixture) -> None:
     import contextlib
 
@@ -622,7 +857,7 @@ def test_ffmpeg_rotation_filters() -> None:
 @pytest.mark.parametrize(
     ("k", "shape", "peak_speed"),
     [
-        (_QUINTIC_K, lambda s: 10 * s**3 - 15 * s**4 + 6 * s**5, 1.875),
+        (MODE0_SMOOTH_SHAPE, lambda s: 10 * s**3 - 15 * s**4 + 6 * s**5, 1.875),
         (_CUBIC_K, lambda s: 3 * s * s - 2 * s**3, 1.5),
     ],
 )
@@ -630,7 +865,8 @@ def test_controller_trapezoid_tracks_the_reference(
     k: float, shape: Callable[[float], float], peak_speed: float
 ) -> None:
     distance, duration = 1.0, 1.0
-    speed, acc = trapezoid_for(distance, duration, k)
+    plan = Trapezoid.timed(distance, duration, k)
+    speed, acc = plan.speed, plan.acceleration
     assert speed <= peak_speed * distance / duration + 1e-3
     ta = speed / acc
     assert 2 * ta + (distance - acc * ta * ta) / speed == pytest.approx(duration)

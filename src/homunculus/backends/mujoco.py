@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import math
 import secrets
 import tempfile
@@ -118,6 +119,57 @@ def robots(rig: str = "panda", robot_id: str | None = None, smooth: bool | str =
     return {robot_id or folder.name: MujocoBackend(SystemClock(), folder, smooth=enable_smooth)}
 
 
+def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> None:
+    """Apply the rig's camera, contact geometry and servo settings before MuJoCo compiles it."""
+    for transform in rig.body_transform:
+        body = spec.body(transform.body)
+        if body is None or body.name == "world":
+            raise StartupError(f"no movable or mounted body named {transform.body!r} to calibrate in {rig.model}")
+        body.pos = transform.pos
+        body.quat = transform.quat
+    for mount in rig.mount:
+        body = spec.body(mount.body)
+        if body is None:
+            raise StartupError(
+                f"rig.toml mounts the camera {mount.camera!r} on the body {mount.body!r}, "
+                f"which the model {rig.model} does not have"
+            )
+        body.add_camera(name=mount.camera, pos=mount.pos, quat=mount.quat, fovy=mount.fovy)
+    if rig.arm_gravity_feedforward:
+        arm_bodies = {spec.joint(name).parent.name for name in rig.arm}
+        for body in spec.bodies:
+            if body.name != "world" and (body.name in arm_bodies or body.parent.gravcomp):
+                body.gravcomp = 1.0
+        for actuator in spec.actuators:
+            if actuator.target in rig.arm:
+                joint = spec.joint(actuator.target)
+                joint.actgravcomp = True
+                joint.actfrcrange = actuator.forcerange
+    for geom_name, filename in rig.collision_hulls.items():
+        geom = spec.geom(geom_name)
+        if geom is None or geom.type != mujoco.mjtGeom.mjGEOM_MESH or geom.group != 3 or geom.mass != 0:
+            raise StartupError(f"collision_hulls requires an existing massless collision mesh geom: {geom_name!r}")
+        path = folder / filename
+        try:
+            hulls = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(hulls, list) or not hulls:
+                raise ValueError("expected a non-empty list of hulls")
+            for i, points in enumerate(hulls):
+                vertices = np.asarray(points, dtype=float)
+                if vertices.ndim != 2 or vertices.shape[1] != 3 or not 4 <= len(vertices) <= 64:
+                    raise ValueError(f"hull {i} needs 4 to 64 XYZ vertices")
+                if not np.isfinite(vertices).all():
+                    raise ValueError(f"hull {i} has non-finite coordinates")
+                name = f"{geom_name}_{i}"
+                spec.add_mesh(name=name, uservert=vertices.ravel())
+                geom.parent.add_geom(
+                    default=geom.classname, name=name, meshname=name, type=geom.type, pos=geom.pos, quat=geom.quat,
+                )
+        except (OSError, TypeError, ValueError) as error:
+            raise StartupError(f"cannot read collision hulls in {path}: {error}") from error
+        spec.delete(geom)
+
+
 def _compile(folder: Path, rig: rigs.Rig) -> tuple[mujoco.MjModel, dict[str, str]]:
     """The rig's model, compiled, and the revisions that say what it was compiled from.
 
@@ -165,15 +217,7 @@ def _compile(folder: Path, rig: rigs.Rig) -> tuple[mujoco.MjModel, dict[str, str
         revisions = {"model_sha256": digest.hexdigest()[:12], **source}
         try:
             spec = mujoco.MjSpec.from_file(str(side_by_side / rig.model))
-            for mount in rig.mount:
-                # MJCF cannot add a child to a body that an included file defines, so a rig states such a camera.
-                body = spec.body(mount.body)
-                if body is None:
-                    raise StartupError(
-                        f"rig.toml mounts the camera {mount.camera!r} on the body {mount.body!r}, "
-                        f"which the model {rig.model} does not have"
-                    )
-                body.add_camera(name=mount.camera, pos=mount.pos, quat=mount.quat, fovy=mount.fovy)
+            configure_rig(spec, folder, rig)
             return spec.compile(), revisions
         except ValueError as error:
             raise StartupError(f"cannot load the model {rig.model} of the rig {folder}: {error}") from None

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, ValidationError
 
@@ -43,6 +44,14 @@ class Mount(Model):
     fovy: float = Field(gt=0, lt=180)  # vertical field of view, in degrees
 
 
+class BodyTransform(Model):
+    """Calibrated transform from the parent body at zero joint angle, in metres and wxyz."""
+
+    body: str
+    pos: list[float] = Field(min_length=3, max_length=3)
+    quat: list[float] = Field(min_length=4, max_length=4)
+
+
 class Rig(Model):
     """What rig.toml holds."""
 
@@ -50,6 +59,9 @@ class Rig(Model):
     menagerie: str | None = None  # the MuJoCo Menagerie robot whose files load beside this folder's
     model: str = Field(pattern=r"^[^/]+$")  # an MJCF file in this folder, not in a folder below it
     arm: list[str] = Field(min_length=1)
+    arm_gravity_feedforward: bool = False
+    collision_hulls: dict[str, Annotated[str, Field(pattern=r"^[\w.-]+\.json$")]] = {}
+    body_transform: list[BodyTransform] = []
     gripper: list[str] = []  # finger joints that slide; none means the rig has no gripper.width/1
     cameras: list[str] = []  # the model cameras that are the robot's own; the others are for spectators
     mount: list[Mount] = []

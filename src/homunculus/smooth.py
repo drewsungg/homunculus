@@ -14,10 +14,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .models import JointLimit, Model, RobotError
-from .profiles import ActivityStatus, MotionJudge, Profile, Reading, measures, register, verified_joint_start
+from .profiles import ActivityStatus, MotionJudge, Profile, Reading, Trapezoid, measures, register, verified_joint_start
+
+MODE0_SMOOTH_SHAPE = 4.02
 
 
 class JointSmoothGoal(Model):
@@ -25,11 +27,19 @@ class JointSmoothGoal(Model):
 
     profile: Literal["joints.smooth/1"]
     target: str
-    positions: dict[str, float] = Field(min_length=1)
+    positions: dict[str, float] = Field(default_factory=dict)
+    delta_positions: dict[str, float] = Field(default_factory=dict)
+    shortest_turn: bool = False
     speed_scale: float = Field(default=1.0, gt=0.0, le=1.0)
     min_duration_s: float | None = Field(default=None, ge=0.0)
     path_tolerance: float | None = Field(default=None, gt=0.0)
     goal_tolerance: float | None = Field(default=None, gt=0.0)
+
+    @model_validator(mode="after")
+    def _one_target(self) -> JointSmoothGoal:
+        if bool(self.positions) == bool(self.delta_positions):
+            raise ValueError("give exactly one of positions or delta_positions")
+        return self
 
 
 class JointSmoothLimits(Model):
@@ -42,6 +52,7 @@ class JointSmoothLimits(Model):
     settle_velocity: float
     settle_time_s: float
     max_settle_wait_s: float = Field(default=2.0, gt=0)
+    reference_curve: Literal["quintic", "lite6_mode0_trapezoid"] = "quintic"
 
 
 @dataclass(frozen=True)
@@ -130,15 +141,22 @@ def _quintic_extrema(poly: _Quintic, duration: float) -> tuple[float, float, flo
 
 @dataclass(frozen=True)
 class SmoothPlan:
-    """One solved synchronized C2 quintic motion across a goal's joints."""
+    """One synchronized motion across a goal's joints with its controller's reference curve."""
 
     joints: tuple[str, ...]
     duration_s: float
     curves: tuple[_Quintic, ...]
+    trapezoid: Trapezoid | None = None
 
     def sample(self, elapsed: float) -> tuple[list[float], list[float]]:
         if self.duration_s <= 0.0 or elapsed >= self.duration_s:
             return [curve.target for curve in self.curves], [0.0] * len(self.curves)
+        if self.trapezoid is not None:
+            fraction, rate = self.trapezoid.sample(elapsed)
+            return (
+                [curve.c0 + fraction * (curve.target - curve.c0) for curve in self.curves],
+                [rate * (curve.target - curve.c0) for curve in self.curves],
+            )
         s = max(0.0, elapsed) / self.duration_s
         inv_t = 1.0 / self.duration_s
         return [curve.position(s) for curve in self.curves], [curve.dp(s) * inv_t for curve in self.curves]
@@ -246,7 +264,11 @@ def solve_smooth(
             maximum=limits.max_duration_s,
         )
     good, best_curves = solved
-    return SmoothPlan(joints=joints, duration_s=good, curves=best_curves)
+    trapezoid = (
+        Trapezoid.timed(1.0, good, MODE0_SMOOTH_SHAPE)
+        if limits.reference_curve == "lite6_mode0_trapezoid" else None
+    )
+    return SmoothPlan(joints=joints, duration_s=good, curves=best_curves, trapezoid=trapezoid)
 
 
 class SmoothJudge(MotionJudge):
@@ -330,7 +352,7 @@ class SmoothJudge(MotionJudge):
 
 def _resolve_smooth(action: JointSmoothGoal, limits: JointSmoothLimits) -> JointSmoothGoal:
     known = {joint.name: joint for joint in limits.joints}
-    unknown = [name for name in action.positions if name not in known]
+    unknown = [name for name in (action.positions or action.delta_positions) if name not in known]
     if unknown:
         raise RobotError(
             "unsupported_parameter",
@@ -373,11 +395,30 @@ def _resolve_smooth(action: JointSmoothGoal, limits: JointSmoothLimits) -> Joint
 
 
 def _activate_smooth(action: JointSmoothGoal, limits: JointSmoothLimits, reading: Reading) -> JointSmoothGoal:
-    solve_smooth(action, limits, reading)
-    return action
+    if not action.delta_positions and not action.shortest_turn:
+        return action
+    measured = reading.values["positions"]
+    start = measured if reading.reference is None else {**measured, **reading.reference.positions}
+    positions = (
+        {name: start[name] + delta for name, delta in action.delta_positions.items()}
+        if action.delta_positions else dict(action.positions)
+    )
+    if action.shortest_turn:
+        for joint in limits.joints:
+            name, low, high = joint.name, joint.min_position, joint.max_position
+            if name not in positions or high - low < math.tau - 1e-4:
+                continue
+            target = positions[name]
+            turns = round((start[name] - target) / math.tau)
+            turns = min(math.floor((high - target) / math.tau), max(math.ceil((low - target) / math.tau), turns))
+            positions[name] = target + turns * math.tau
+    return _resolve_smooth(
+        action.model_copy(update={"positions": positions, "delta_positions": {}, "shortest_turn": False}), limits
+    )
 
 
-def _expected_smooth_end(action: JointSmoothGoal, _limits: JointSmoothLimits, reading: Reading) -> dict[str, Any]:
+def _expected_smooth_end(action: JointSmoothGoal, limits: JointSmoothLimits, reading: Reading) -> dict[str, Any]:
+    action = _activate_smooth(action, limits, reading)
     return {
         **reading.values,
         "positions": {**reading.values["positions"], **action.positions},
@@ -398,6 +439,7 @@ register(
         limits=JointSmoothLimits,
         resolve=_resolve_smooth,
         activate=_activate_smooth,
+        planned_duration_s=lambda action, limits, reading: solve_smooth(action, limits, reading).duration_s,
         expected_end=_expected_smooth_end,
         judge=lambda action, limits, reading: SmoothJudge(action, limits, solve_smooth(action, limits, reading)),
         measure=_measure_smooth,

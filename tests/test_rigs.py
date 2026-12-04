@@ -5,6 +5,7 @@ read it from Menagerie's cache after that.
 """
 
 import json
+import math
 import shutil
 
 import pytest
@@ -67,16 +68,42 @@ def folder(tmp_path, rig: str = RIG, model: str = MODEL):
 
 
 def test_every_shipped_rig_is_listed_by_its_folder_and_reads_as_a_rig():
-    assert rigs.names() == ["panda", "so101", "ur5e"]
+    assert rigs.names() == ["lite6", "panda", "so101", "ur5e"]
     for name in rigs.names():
         rig = rigs.load(rigs.find(name))
         assert (rigs.find(name) / rig.model).is_file()
         assert rig.menagerie  # none of them carries its robot's files
 
 
+def test_lite6_wrist_proxy_clears_the_recorded_pose_but_still_detects_deep_contact():
+    mujoco = pytest.importorskip("mujoco")
+    from homunculus.backends.mujoco import _compile
+
+    folder = rigs.find("lite6")
+    model, _ = _compile(folder, rigs.load(folder))
+    data = mujoco.MjData(model)
+    wrist = {model.body("link4").id, model.body("link6").id}
+    data.qpos[model.joint("joint6").qposadr[0]] = -4.379485
+    for angle, expect_contact in ((97.36, False), (124.0, True)):
+        data.qpos[model.joint("joint5").qposadr[0]] = math.radians(angle)
+        mujoco.mj_forward(model, data)
+        actual = any({model.geom_bodyid[c.geom1], model.geom_bodyid[c.geom2]} == wrist for c in data.contact)
+        assert actual == expect_contact
+
+    # Held-out controller forward-kinematics queries at the low, middle and high end of the J3 range.
+    for q, flange in (
+        ((0.61471, 0.80299, -0.06109, 1.93513, -1.39115, 0.74920), (0.035835, -0.043887, 0.179029)),
+        ((1.94538, 0.00240, 2.58745, 1.79325, -0.11746, -0.44251), (-0.033325, 0.073779, 0.734790)),
+        ((-1.21189, -0.09209, 5.23599, -1.17901, -1.03783, -0.28375), (-0.015745, 0.175799, 0.204085)),
+    ):
+        data.qpos[:6] = q
+        mujoco.mj_kinematics(model, data)
+        assert math.dist(data.site("attachment_site").xpos, flange) < 0.001
+
+
 def test_a_command_names_a_shipped_rig_in_any_case_and_a_rig_of_your_own_by_its_path(tmp_path, monkeypatch):
     assert rigs.find("SO101") == rigs.find("so101") == rigs.SHIPPED / "so101"
-    with pytest.raises(StartupError, match="no rig named 'so100'; homunculus ships panda, so101, ur5e"):
+    with pytest.raises(StartupError, match="no rig named 'so100'; homunculus ships lite6, panda, so101, ur5e"):
         rigs.find("so100")
 
     mine = folder(tmp_path)
@@ -236,7 +263,8 @@ def test_rigs_lists_the_shipped_rigs_without_mujoco(capsys):
     assert cli_main(["--json", "rigs"]) == 0
     listed = json.loads(capsys.readouterr().out)["rigs"]
     assert [rig["name"] for rig in listed] == rigs.names()
-    assert listed[1]["menagerie"] == "robotstudio_so101" and listed[1]["cameras"] == ["wrist_cam"]
+    so101 = next(rig for rig in listed if rig["name"] == "so101")
+    assert so101["menagerie"] == "robotstudio_so101" and so101["cameras"] == ["wrist_cam"]
 
 
 @pytest.mark.parametrize(

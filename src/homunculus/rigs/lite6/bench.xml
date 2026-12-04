@@ -1,0 +1,3 @@
+<mujoco model="lite6">
+  <include file="lite6.xml"/>
+</mujoco>

@@ -396,8 +396,10 @@ def create_app(service: Service) -> FastAPI:
         return runtime.submit_goal(principal, request)
 
     @robot.get("/goals/{goal_id}")
-    def goal(runtime: Robot, goal_id: str) -> Goal:
-        return runtime.goal(goal_id)
+    def goal(
+        runtime: Robot, goal_id: str, after_state: str | None = None, wait_s: Annotated[float, Query(ge=0)] = 0.0
+    ) -> Goal:
+        return runtime.goal(goal_id, after_state=after_state, wait_s=wait_s)
 
     @robot.post("/goals/{goal_id}/cancel", status_code=202)
     async def cancel_goal(runtime: Robot, principal: Caller, goal_id: str, authority: Authority | None = None) -> Goal:
@@ -435,8 +437,10 @@ def create_app(service: Service) -> FastAPI:
         return runtime.manage(principal, request)
 
     @robot.get("/operations/{operation_id}")
-    def operation(runtime: Robot, operation_id: str) -> Operation:
-        return runtime.operation(operation_id)
+    def operation(
+        runtime: Robot, operation_id: str, after_state: str | None = None, wait_s: Annotated[float, Query(ge=0)] = 0.0
+    ) -> Operation:
+        return runtime.operation(operation_id, after_state=after_state, wait_s=wait_s)
 
     @robot.get("/events")
     async def events(

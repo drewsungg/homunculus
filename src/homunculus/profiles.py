@@ -131,7 +131,8 @@ def _resolve_pose(action: ToolPoseGoal, limits: ToolPoseLimits) -> ToolPoseGoal:
             parameter="frame_id",
             supported=limits.frames,
         )
-    norm = math.sqrt(sum(v * v for v in action.orientation_xyzw))
+    orientation = action.delta_pose.orientation_xyzw if action.delta_pose is not None else action.orientation_xyzw
+    norm = math.sqrt(sum(v * v for v in orientation))
     if abs(norm - 1.0) > QUATERNION_NORM_TOLERANCE:
         raise RobotError(
             "invalid_request",
@@ -139,24 +140,40 @@ def _resolve_pose(action: ToolPoseGoal, limits: ToolPoseLimits) -> ToolPoseGoal:
             f"a unit quaternion is required (within {QUATERNION_NORM_TOLERANCE})",
             parameter="orientation_xyzw",
         )
-    for axis, value, low, high in zip(
-        "xyz", action.position_m, limits.workspace_min_m, limits.workspace_max_m, strict=True
-    ):
-        _within(f"position_m.{axis}", value, low, high)
+    if action.position_m is not None:
+        for axis, value, low, high in zip(
+            "xyz", action.position_m, limits.workspace_min_m, limits.workspace_max_m, strict=True
+        ):
+            _within(f"position_m.{axis}", value, low, high)
     speed = limits.default_speed_m_s if action.speed_m_s is None else action.speed_m_s
     _within("speed_m_s", speed, limits.min_speed_m_s, limits.max_speed_m_s)
     position_tolerance = action.position_tolerance_m or limits.position_tolerance_m
     orientation_tolerance = action.orientation_tolerance_rad or limits.orientation_tolerance_rad
     _within("position_tolerance_m", position_tolerance, 0.0, limits.max_position_tolerance_m)
     _within("orientation_tolerance_rad", orientation_tolerance, 0.0, limits.max_orientation_tolerance_rad)
-    return action.model_copy(
-        update={
-            "orientation_xyzw": [v / norm for v in action.orientation_xyzw],
-            "speed_m_s": speed,
-            "position_tolerance_m": position_tolerance,
-            "orientation_tolerance_rad": orientation_tolerance,
-        }
-    )
+    update = {
+        "speed_m_s": speed, "position_tolerance_m": position_tolerance,
+        "orientation_tolerance_rad": orientation_tolerance,
+    }
+    orientation = [v / norm for v in orientation]
+    if action.delta_pose is None:
+        update["orientation_xyzw"] = orientation
+    else:
+        update["delta_pose"] = action.delta_pose.model_copy(update={"orientation_xyzw": orientation})
+    return action.model_copy(update=update)
+
+
+def _activate_pose(action: ToolPoseGoal, limits: ToolPoseLimits, reading: Reading) -> ToolPoseGoal:
+    if action.delta_pose is None:
+        return action
+    from .kinematics import quat_mul
+
+    tool, delta = reading.values["tool"], action.delta_pose
+    return _resolve_pose(action.model_copy(update={
+        "position_m": [p + d for p, d in zip(tool["position_m"], delta.position_m, strict=True)],
+        "orientation_xyzw": quat_mul(delta.orientation_xyzw, tool["orientation_xyzw"]),
+        "delta_pose": None,
+    }), limits)
 
 
 def resolve_stream(spec: StreamSpec, binding: ProfileBinding) -> BaseVelocityLimits:
@@ -254,6 +271,10 @@ def _resolve_trajectory(action: JointTrajectoryGoal, limits: JointTrajectoryLimi
     if len(set(action.joints)) != len(action.joints):
         raise RobotError("invalid_request", "each joint may be named only once", parameter="joints")
     points = action.points
+    if action.blend_radius_rad is not None:
+        if limits.max_blend_radius_rad is None:
+            raise RobotError("unsupported_parameter", "this controller has no native joint blending")
+        _within("blend_radius_rad", action.blend_radius_rad, 0.0, limits.max_blend_radius_rad)
     if len(points) > limits.max_points:
         raise RobotError(
             "limit_exceeded",
@@ -393,15 +414,24 @@ def activate_trajectory(
                     position_tolerance=limits.start_position_tolerance,
                     velocity_tolerance=limits.start_velocity_tolerance,
                 )
-        return action
-    start = TrajectoryPoint(time_s=0.0, positions=start_q, velocities=start_v)
-    known = {joint.name: joint for joint in limits.joints}
-    check_path(
-        [start, first],
-        [known[name] for name in action.joints],
-        slack=limits.start_position_tolerance,
-    )
-    return action.model_copy(update={"points": [start, *action.points]})
+    else:
+        start = TrajectoryPoint(time_s=0.0, positions=start_q, velocities=start_v)
+        known = {joint.name: joint for joint in limits.joints}
+        check_path([start, first], [known[name] for name in action.joints], slack=limits.start_position_tolerance)
+        action = action.model_copy(update={"points": [start, *action.points]})
+    if limits.max_blend_radius_rad is not None:
+        points = action.points
+        if len(points) < 2 or (action.blend_radius_rad is not None and len(points) < 3):
+            raise RobotError("invalid_request", "a move needs a destination and blending needs an interior waypoint")
+        if any(abs(v) > limits.settle_velocity for v in points[0].velocities):
+            raise RobotError("start_condition_failed", "the Lite 6 waypoint queue must start at rest")
+        if len(points) > 2 and any(math.dist(a.positions, b.positions) <= 1e-4 for a, b in itertools.pairwise(points)):
+            raise RobotError("unsupported_parameter", "the Lite 6 controller's waypoint queue cannot hold timed pauses")
+        if action.blend_radius_rad is None and any(
+            abs(v) > limits.settle_velocity for point in points[1:-1] for v in point.velocities
+        ):
+            raise RobotError("unsupported_parameter", "moving through an interior waypoint requires blend_radius_rad")
+    return action
 
 
 def check_path(points: Sequence[TrajectoryPoint], joints: Sequence[JointLimit], slack: float = 0.0) -> None:
@@ -480,6 +510,60 @@ def _segment_extrema(p0: float, v0: float, p1: float, v1: float, duration: float
 # --------------------------------------------------------------------------
 # Judges: success and failure, decided from what a backend measured
 # --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Trapezoid:
+    """Rest-to-rest distance travelled under a speed and acceleration ceiling."""
+
+    distance: float
+    speed: float
+    acceleration: float
+
+    @classmethod
+    def timed(cls, distance: float, duration: float, shape: float) -> Trapezoid:
+        acceleration = shape * distance / duration**2
+        speed = distance / duration * (shape - math.sqrt(shape * (shape - 4.0))) / 2.0
+        return cls(distance, speed, acceleration)
+
+    @property
+    def ramp_s(self) -> float:
+        if not self.distance:
+            return 0.0
+        return min(self.speed / self.acceleration, math.sqrt(self.distance / self.acceleration))
+
+    @property
+    def duration_s(self) -> float:
+        ramp = self.ramp_s
+        return ramp + self.distance / (self.acceleration * ramp) if ramp else 0.0
+
+    def sample(self, elapsed: float) -> tuple[float, float]:
+        """Return distance and speed along the move."""
+        ramp, end = self.ramp_s, self.duration_s
+        t = max(0.0, elapsed)
+        if t >= end:
+            return self.distance, 0.0
+        if t < ramp:
+            return 0.5 * self.acceleration * t**2, self.acceleration * t
+        if t > end - ramp:
+            remaining = end - t
+            return self.distance - 0.5 * self.acceleration * remaining**2, self.acceleration * remaining
+        speed = self.acceleration * ramp
+        return speed * (t - 0.5 * ramp), speed
+
+
+def lite6_pose_trapezoid(
+    distance: float, turn: float, *, speed: float, max_speed: float, max_acceleration: float, max_rotation_rate: float
+) -> Trapezoid:
+    """Mode-0 Cartesian command and reference for the Lite 6 controller."""
+    duration = max(1.5 * distance / speed, 1.5 * turn / max_rotation_rate, 0.2)
+    # Firmware v2.5.100 made a stationary TCP turn about 1.6 deg/s at 5 mm/s.
+    equivalent = max(distance, 0.005 * turn / math.radians(1.6))
+    timed = Trapezoid.timed(equivalent, duration, 4.86)
+    ceiling = max_speed if distance <= 0.0001 else speed
+    return Trapezoid(
+        equivalent, min(ceiling, max(0.005, timed.speed)), min(max_acceleration, max(0.05, timed.acceleration))
+    )
 
 
 @dataclass(frozen=True)
@@ -664,6 +748,7 @@ class PosePath:
     goal_m: tuple[float, float, float]
     goal_xyzw: tuple[float, float, float, float]
     duration_s: float
+    trapezoid: Trapezoid | None = None
 
     @classmethod
     def from_goal(
@@ -678,6 +763,13 @@ class PosePath:
         turn = quaternion_angle(aligned, action.orientation_xyzw)
         # A smoothstep's peak rate is 1.5 times its mean.
         duration_s = max(1.5 * distance / action.speed_m_s, 1.5 * turn / limits.max_rotation_rate_rad_s, 0.2)
+        trapezoid = None
+        if limits.lite6_mode0_acceleration_m_s2 is not None:
+            trapezoid = lite6_pose_trapezoid(
+                distance, turn, speed=action.speed_m_s, max_speed=limits.max_speed_m_s,
+                max_acceleration=limits.lite6_mode0_acceleration_m_s2, max_rotation_rate=limits.max_rotation_rate_rad_s,
+            )
+            duration_s = max(0.2, trapezoid.duration_s)
         return cls(
             start_m=(float(start_m[0]), float(start_m[1]), float(start_m[2])),
             start_xyzw=(aligned[0], aligned[1], aligned[2], aligned[3]),
@@ -689,14 +781,20 @@ class PosePath:
                 float(action.orientation_xyzw[3]),
             ),
             duration_s=duration_s,
+            trapezoid=trapezoid,
         )
 
     def reference(self, elapsed: float) -> tuple[list[float], list[float]]:
         """The reference position and xyzw orientation `elapsed` seconds after activation."""
-        t = min(1.0, max(0.0, elapsed / self.duration_s))
-        s = t * t * (3 - 2 * t)
+        s = self.progress(elapsed)
         position = [a + s * (b - a) for a, b in zip(self.start_m, self.goal_m, strict=True)]
         return position, _slerp(self.start_xyzw, self.goal_xyzw, s)
+
+    def progress(self, elapsed: float) -> float:
+        if self.trapezoid is not None and self.trapezoid.distance:
+            return self.trapezoid.sample(elapsed)[0] / self.trapezoid.distance
+        t = min(1.0, max(0.0, elapsed / self.duration_s))
+        return t * t * (3 - 2 * t)
 
 
 class PoseJudge(MotionJudge):
@@ -957,6 +1055,7 @@ class Profile[A: Model, L: Model, J: MotionJudge]:
     measure: Callable[[J, Reading], ActivityStatus]
     activate: Callable[[A, L, Reading], A] = lambda action, limits, reading: action  # bind the request to the start
     duration_s: Callable[[A], float | None] = lambda action: None  # how long the request says its motion takes
+    planned_duration_s: Callable[[A, L, Reading], float] | None = None
     # Predicted sample values after this goal succeeds, for admission/validation of goals queued behind it.
     # Dispatch always re-checks real measurements.
     expected_end: Callable[[A, L, Reading], Mapping[str, Any] | None] = lambda action, limits, reading: None
@@ -1007,7 +1106,8 @@ def _expected_posture_end(action: HandPostureGoal, limits: HandPostureLimits, re
     }
 
 
-def _expected_pose_end(action: ToolPoseGoal, _limits: ToolPoseLimits, reading: Reading) -> dict[str, Any]:
+def _expected_pose_end(action: ToolPoseGoal, limits: ToolPoseLimits, reading: Reading) -> dict[str, Any]:
+    action = _activate_pose(action, limits, reading)
     tool = {
         **reading.values.get("tool", {}),
         "position_m": list(action.position_m),
@@ -1059,7 +1159,11 @@ register(
         action=ToolPoseGoal,
         limits=ToolPoseLimits,
         resolve=_resolve_pose,
+        activate=_activate_pose,
         expected_end=_expected_pose_end,
+        planned_duration_s=lambda action, limits, reading: PosePath.from_goal(
+            action, limits, reading.values["tool"]["position_m"], reading.values["tool"]["orientation_xyzw"]
+        ).duration_s,
         judge=lambda action, limits, reading: PoseJudge(
             action, limits, reading.values["tool"]["position_m"], reading.values["tool"]["orientation_xyzw"]
         ),

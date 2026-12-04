@@ -11,10 +11,11 @@ Optional --backend-arg flags:
     ip=192.168.1.194              (controller address; the SDK talks TCP port 502)
     camera=USB2.0_CAM1            (AVFoundation device name, or 'none' to disable)
     camera_rotate=0               (0|90|180|270, clockwise, applied by ffmpeg before anything sees the image)
-    width=1280 height=720 fps=30  (camera capture format, before rotation)
+    width=1280 height=960 fps=30  (camera capture format, before rotation)
     robot_id=lite6-real           (default: lite6-real)
     calibration=/path/to/cal.json (optional RobotCalibration JSON; default $HOMUNCULUS_HOME/calibration/<robot_id>.json)
     gripper=lite                  (lite: UFactory Gripper Lite open/close/stop operations; none: no gripper)
+    gripper_pulse_s=0             (seconds to energize the gripper; 0 keeps it energized until stop)
     max_joint_speed=0.5           (rad/s, 0.05..3.14)
     max_joint_acc=1.5             (rad/s^2, 0.1..20)
     max_tcp_speed=0.1             (m/s, 0.005..0.5)
@@ -37,19 +38,23 @@ Safety defaults:
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import math
 import secrets
+import select
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import warnings
 from collections.abc import Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from ..kinematics import load_calibration, resolve_transform
 from ..models import (
@@ -70,7 +75,7 @@ from ..models import (
     ToolPoseGoal,
     ToolPoseLimits,
 )
-from ..profiles import ActivityStatus, PosePath, Reading
+from ..profiles import ActivityStatus, PosePath, Reading, Trapezoid
 from ..runtime import (
     Backend,
     BackendFacts,
@@ -81,7 +86,7 @@ from ..runtime import (
     StartupError,
     SystemClock,
 )
-from ..smooth import JointSmoothGoal, JointSmoothLimits, solve_smooth
+from ..smooth import MODE0_SMOOTH_SHAPE, JointSmoothGoal, JointSmoothLimits, solve_smooth
 
 log = logging.getLogger(__name__)
 
@@ -115,16 +120,7 @@ _STOPPED_STATES = (4, 5)
 #   and stays within 2.3% of D of the reference.
 # - joints.trajectory/1 and tool.pose.linear/1 cubic (peak speed 1.5 D/T, acceleration 6 D/T^2): K = 4.86 gives
 #   speed 1.41 D/T and stays within 0.8% of D.
-_QUINTIC_K = 4.02
 _CUBIC_K = 4.86
-
-
-def trapezoid_for(distance: float, duration: float, k: float) -> tuple[float, float]:
-    """(speed, acceleration) of the trapezoid that covers `distance` in exactly `duration` with acceleration
-    k * distance / duration^2 (k > 4; k = 4 is the triangle)."""
-    acc = k * distance / (duration * duration)
-    speed = (acc * duration - math.sqrt(acc * (acc * duration * duration - 4.0 * distance))) / 2.0
-    return speed, acc
 
 
 def rpy_to_xyzw(roll: float, pitch: float, yaw: float) -> list[float]:
@@ -159,6 +155,8 @@ class XArmLike(Protocol):
     def axis(self) -> int: ...
     @property
     def mode(self) -> int: ...
+    @property
+    def connected(self) -> bool: ...
 
     def get_version(self) -> tuple[int, str]: ...
     def get_state(self) -> tuple[int, int]: ...
@@ -177,9 +175,10 @@ class XArmLike(Protocol):
     def set_position(self, **kwargs: Any) -> int: ...
     def clean_error(self) -> int: ...
     def clean_warn(self) -> int: ...
-    def open_lite6_gripper(self) -> int: ...
-    def close_lite6_gripper(self) -> int: ...
-    def stop_lite6_gripper(self) -> int: ...
+    def open_lite6_gripper(self, sync: bool = True) -> int: ...
+    def close_lite6_gripper(self, sync: bool = True) -> int: ...
+    def stop_lite6_gripper(self, sync: bool = True) -> int: ...
+    def connect(self) -> None: ...
     def disconnect(self) -> None: ...
 
 
@@ -198,7 +197,9 @@ _IP_BOUND_IF = 25
 def _ifconfig_ipv4() -> list[tuple[str, int, int]]:
     """(interface, address, netmask) for every IPv4 address `ifconfig` lists."""
     try:
-        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5, check=True).stdout
+        out = subprocess.run(
+            [shutil.which("ifconfig") or "/sbin/ifconfig"], capture_output=True, text=True, timeout=5, check=True
+        ).stdout
     except OSError, subprocess.SubprocessError:
         return []
     found: list[tuple[str, int, int]] = []
@@ -282,105 +283,138 @@ def _open_xarm(ip: str, interface: str | None = None) -> Iterator[XArmLike]:
             "lite6_real needs UFactory's xarm-python-sdk: install homunculus with the [lite6] extra, "
             'for example `uv tool install --python 3.15 "homunculus[lite6] @ ..."`'
         ) from None
-    if interface is not None:
-        socket_port.socket = _BoundSocketModule(interface)
     via = f" over {interface}" if interface else ""
-    try:
-        arm = XArmAPI(ip, is_radian=True)
-    except Exception as error:
-        raise StartupError(f"cannot connect to the Lite 6 controller at {ip}:502{via}: {error}") from None
-    if not arm.connected:
-        raise StartupError(f"cannot connect to the Lite 6 controller at {ip}:502{via}")
-    try:
+    with contextlib.ExitStack() as stack:
+        if interface is not None:
+            stack.callback(setattr, socket_port, "socket", socket_port.socket)
+            socket_port.socket = _BoundSocketModule(interface)
+        arm = XArmAPI(ip, is_radian=True, do_not_open=True)
+        stack.callback(arm.disconnect)
+        try:
+            arm.connect()
+        except Exception as error:
+            raise StartupError(f"cannot connect to the Lite 6 controller at {ip}:502{via}: {error}") from error
+        if not arm.connected:
+            raise StartupError(f"cannot connect to the Lite 6 controller at {ip}:502{via}")
         if arm.device_type != LITE6_DEVICE_TYPE or arm.axis != 6:
             raise StartupError(
                 f"the controller at {ip} reports device_type={arm.device_type} axis={arm.axis}; "
                 f"lite6_real only drives a Lite 6 (device_type={LITE6_DEVICE_TYPE}, 6 axes)"
             )
         yield arm
-    finally:
-        arm.disconnect()
 
 
 class _FFmpegCamera:
-    """Live MJPEG reader over an active ffmpeg AVFoundation subprocess (created by `_open_ffmpeg_camera`)."""
+    """One capture process shared by snapshots and video, started by the first request."""
 
-    def __init__(
-        self, device: str, width: int, height: int, fps: int, clock: Clock, proc: subprocess.Popen[bytes]
-    ) -> None:
-        self.device = device
-        self.width = width
-        self.height = height
-        self.fps = fps
+    IDLE_S = 2.0
+    STALE_S = 2.0
+
+    def __init__(self, device: str, width: int, height: int, fps: int, clock: Clock, command: list[str]) -> None:
+        self.device, self.width, self.height, self.fps = device, width, height, fps
         self._clock = clock
-        self._lock = threading.Lock()
-        self._ready = threading.Event()
-        self._stop = threading.Event()
+        self._command = command
+        self._condition = threading.Condition()
+        self._requested_until = 0.0
+        self._closing = False
         self._latest: tuple[bytes, float] | None = None
         self._error: str | None = None
-        self._proc = proc
         self._thread = threading.Thread(target=self._reader, name="lite6-camera")
+
+    def __enter__(self) -> _FFmpegCamera:
         self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        with self._condition:
+            self._closing = True
+            self._condition.notify_all()
+        self._thread.join()
 
     def _reader(self) -> None:
-        stdout = self._proc.stdout
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closing or self._requested_until > self._clock.now())
+                if self._closing:
+                    return
+            try:
+                with (
+                    tempfile.TemporaryFile() as stderr,
+                    subprocess.Popen(self._command, stdout=subprocess.PIPE, stderr=stderr, bufsize=0) as proc,
+                ):
+                    try:
+                        self._read_frames(proc)
+                    except OSError as error:
+                        stderr.seek(max(0, stderr.seek(0, 2) - 1024))
+                        detail = stderr.read().decode(errors="replace").strip()
+                        if detail:
+                            raise OSError(f"{error}: {detail}") from error
+                        raise
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            except OSError as error:
+                with self._condition:
+                    self._error = str(error)
+                    self._latest = None
+                    self._requested_until = 0.0
+                    self._condition.notify_all()
+
+    def _read_frames(self, proc: subprocess.Popen[bytes]) -> None:
+        stdout = proc.stdout
         if stdout is None:
-            return
+            raise RuntimeError("ffmpeg stdout was not piped")
         buf = bytearray()
-        try:
-            while not self._stop.is_set():
-                chunk = stdout.read(16384)
-                if not chunk:
+        last_frame = self._clock.now()
+        while True:
+            with self._condition:
+                now = self._clock.now()
+                if self._closing or now >= self._requested_until:
+                    self._latest = None
+                    self._condition.notify_all()
+                    return
+            if now - last_frame >= self.STALE_S:
+                raise OSError(f"camera {self.device!r} stopped delivering fresh frames")
+            ready, _, _ = select.select([stdout], [], [], 0.2)
+            if not ready:
+                continue
+            chunk = stdout.read(65536)
+            if not chunk:
+                raise OSError(f"ffmpeg ended the stream for {self.device!r}")
+            buf.extend(chunk)
+            while True:
+                start = buf.find(b"\xff\xd8")
+                if start < 0:
+                    del buf[:-1]  # Keep a possible JPEG marker split across reads.
                     break
-                buf.extend(chunk)
-                while True:
-                    start = buf.find(b"\xff\xd8")
-                    if start < 0:
-                        buf.clear()
-                        break
-                    if start > 0:
-                        del buf[:start]
-                    end = buf.find(b"\xff\xd9", 2)
-                    if end < 0:
-                        break
-                    frame = bytes(buf[: end + 2])
-                    del buf[: end + 2]
-                    now = self._clock.now()
-                    with self._lock:
-                        self._latest = (frame, now)
-                    self._ready.set()
-        finally:
-            if not self._stop.is_set():
-                stderr_text = ""
-                if self._proc.stderr is not None:
-                    with contextlib.suppress(OSError):
-                        stderr_text = self._proc.stderr.read().decode(errors="replace").strip()
-                with self._lock:
-                    self._error = stderr_text or f"camera stream from {self.device!r} ended unexpectedly"
-                self._ready.set()
+                del buf[:start]
+                end = buf.find(b"\xff\xd9", 2)
+                if end < 0:
+                    break
+                frame = bytes(buf[:end + 2])
+                del buf[:end + 2]
+                last_frame = self._clock.now()
+                with self._condition:
+                    self._latest = (frame, last_frame)
+                    self._condition.notify_all()
 
     def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]:
-        if not self._ready.wait(timeout=timeout_s):
-            raise RobotError("backend_error", f"camera {self.device!r} produced no frame within {timeout_s:g} s")
-        with self._lock:
-            if self._latest is None:
-                raise RobotError("backend_error", self._error or f"camera {self.device!r} failed")
+        with self._condition:
+            self._error = None
+            self._requested_until = self._clock.now() + max(self.IDLE_S, timeout_s)
+            self._condition.notify_all()
+            self._condition.wait_for(
+                lambda: self._closing or self._error is not None or (
+                    self._latest is not None and self._clock.now() - self._latest[1] < self.STALE_S
+                ),
+                timeout=timeout_s,
+            )
+            if self._error is not None:
+                raise RobotError("backend_error", self._error)
+            if self._latest is None or self._clock.now() - self._latest[1] >= self.STALE_S or self._closing:
+                raise RobotError("backend_error", f"camera {self.device!r} has no fresh frame")
+            self._requested_until = self._clock.now() + self.IDLE_S
             return self._latest
-
-    def close(self) -> None:
-        self._stop.set()
-        if self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=1.0)
-        for pipe in (self._proc.stdout, self._proc.stderr):
-            if pipe is not None:
-                with contextlib.suppress(OSError):
-                    pipe.close()
-        self._thread.join(timeout=2.0)
 
 
 # ffmpeg filters that turn the sensor image clockwise by the given angle.
@@ -411,16 +445,14 @@ def ffmpeg_camera_command(
         "-f",
         "mjpeg",
         "-q:v",
-        "2",
+        "5",
         "-",
     ]
 
 
-@contextlib.contextmanager
-def _open_ffmpeg_camera(
-    device: str, width: int, height: int, fps: int, rotate: int, clock: Clock, trim_bottom: int = 0
-) -> Iterator[_FFmpegCamera]:
-    """Scope the ffmpeg subprocess and reader thread strictly to a `with` block."""
+def _ffmpeg_camera(
+    device: str, width: int, height: int, fps: int, rotate: int, clock: Clock, trim_bottom: int
+) -> _FFmpegCamera:
     if sys.platform != "darwin":
         raise StartupError(f"lite6_real camera capture currently supports macOS only (got {sys.platform!r})")
     ffmpeg = shutil.which("ffmpeg")
@@ -429,21 +461,7 @@ def _open_ffmpeg_camera(
     cmd = ffmpeg_camera_command(ffmpeg, device, width, height, fps, rotate, trim_bottom)
     kept_h = height - trim_bottom
     out_w, out_h = (kept_h, width) if rotate in (90, 270) else (width, kept_h)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-    try:
-        cam = _FFmpegCamera(device, out_w, out_h, fps, clock, proc)
-    except BaseException:
-        proc.kill()
-        proc.wait(timeout=1.0)
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None:
-                with contextlib.suppress(OSError):
-                    pipe.close()
-        raise
-    try:
-        yield cam
-    finally:
-        cam.close()
+    return _FFmpegCamera(device, out_w, out_h, fps, clock, cmd)
 
 
 @dataclass(frozen=True)
@@ -453,6 +471,13 @@ class _ArmMove:
     activity_id: str
     started_s: float
     duration_s: float
+
+
+@dataclass(frozen=True)
+class _JointSegment:
+    target: list[float]
+    duration_s: float
+    blend_radius_rad: float | None = None
 
 
 @dataclass(frozen=True)
@@ -496,6 +521,7 @@ def robots(
     robot_id: str = "lite6-real",
     calibration: str = "",
     gripper: str = "lite",
+    gripper_pulse_s: str = "0",
     max_joint_speed: str = "0.5",
     max_joint_acc: str = "1.5",
     max_tcp_speed: str = "0.1",
@@ -517,13 +543,14 @@ def robots(
     width_int = _parse_int_arg("width", width, low=64, high=4096)
     height_int = _parse_int_arg("height", height, low=64, high=4096)
     fps_int = _parse_int_arg("fps", fps, low=1, high=120)
+    pulse = _parse_float_arg("gripper_pulse_s", gripper_pulse_s, low=0, high=5)
     cam_name = None if camera.strip().lower() in ("", "none", "off", "false") else camera.strip()
     cal_path = Path(calibration).expanduser().resolve() if calibration.strip() else None
     clock = SystemClock()
     with contextlib.ExitStack() as stack:
         arm = stack.enter_context(_open_xarm(ip.strip(), _pick_interface(ip.strip(), interface.strip())))
         cam = (
-            stack.enter_context(_open_ffmpeg_camera(cam_name, width_int, height_int, fps_int, rotate, clock, trim))
+            stack.enter_context(_ffmpeg_camera(cam_name, width_int, height_int, fps_int, rotate, clock, trim))
             if cam_name is not None
             else None
         )
@@ -536,6 +563,7 @@ def robots(
             camera_rotate=rotate,
             calibration_path=cal_path,
             gripper=gripper == "lite",
+            gripper_pulse_s=pulse,
             **limits,
         )
         backend.adopt(stack.pop_all())
@@ -556,6 +584,7 @@ class Lite6RealBackend(Backend):
         camera_rotate: int = 0,
         calibration_path: Path | None = None,
         gripper: bool = True,
+        gripper_pulse_s: float = 0,
         max_joint_speed: float = 0.5,
         max_joint_acc: float = 1.5,
         max_tcp_speed: float = 0.1,
@@ -568,6 +597,7 @@ class Lite6RealBackend(Backend):
         self._camera = camera
         self._camera_rotate = camera_rotate
         self._gripper = gripper
+        self._gripper_pulse_s = gripper_pulse_s
         self._max_joint_speed = max_joint_speed
         self._max_joint_acc = max_joint_acc
         self._max_tcp_speed = max_tcp_speed
@@ -579,7 +609,6 @@ class Lite6RealBackend(Backend):
         self._time = 0.0
         # What close() runs. adopt() adds the camera and connection that robots() opened, released after this stop.
         self._stack = contextlib.ExitStack()
-        self._stack.callback(self._safe_stop)
 
         self._calibration, self._calibration_sha = load_calibration(robot_id, calibration_path)
         self._low, self._high = self._joint_ranges(self._calibration)
@@ -596,6 +625,7 @@ class Lite6RealBackend(Backend):
         self._firmware = version
         self._enabled = False  # whether this backend has sent motion_enable/set_mode(0)/set_state(0)
         self._gripper_command = "unknown"  # what was last sent; the Gripper Lite reports nothing back
+        self._gripper_off_at: float | None = None
         self._motion: _ArmMove | None = None
         self._still_for = 0.0
         self._fault: str | None = None
@@ -609,6 +639,11 @@ class Lite6RealBackend(Backend):
         self._positions = list(first.positions)
         self._velocities = [0.0] * len(JOINTS)
         self._latest_transforms = self._transforms(first)
+        self._reconnect: float | Future[None] | Literal["recover"] | None = None
+        self._connections = self._stack.enter_context(
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="lite6-connect")
+        )
+        self._stack.callback(self._safe_stop)
 
         joint_limits = [
             JointLimit(
@@ -624,8 +659,7 @@ class Lite6RealBackend(Backend):
         self._trajectory_limits = JointTrajectoryLimits(
             profile="joints.trajectory/1",
             joints=joint_limits,
-            # One segment from the measured start, which the controller plans as one move.
-            max_points=1,
+            max_points=8,
             max_duration_s=60.0,
             start_position_tolerance=0.02,
             start_velocity_tolerance=0.05,
@@ -634,6 +668,7 @@ class Lite6RealBackend(Backend):
             settle_velocity=0.02,
             settle_time_s=0.2,
             max_settle_wait_s=2.0,
+            max_blend_radius_rad=0.02,
         )
         self._smooth_limits = JointSmoothLimits(
             profile="joints.smooth/1",
@@ -645,6 +680,7 @@ class Lite6RealBackend(Backend):
             settle_velocity=0.02,
             settle_time_s=0.2,
             max_settle_wait_s=2.0,
+            reference_curve="lite6_mode0_trapezoid",
         )
         self._tool_limits = ToolPoseLimits(
             profile="tool.pose.linear/1",
@@ -664,14 +700,13 @@ class Lite6RealBackend(Backend):
             max_orientation_tolerance_rad=0.2,
             settle_time_s=0.2,
             max_settle_wait_s=3.0,
+            lite6_mode0_acceleration_m_s2=max_tcp_acc,
         )
 
     def adopt(self, resources: contextlib.ExitStack) -> None:
         """Take over what robots() opened (camera, connection). close() stops the arm first, then releases them."""
-        stack = contextlib.ExitStack()
-        stack.push(resources)
-        stack.callback(self._safe_stop)
-        self._stack = stack
+        resources.enter_context(self._stack.pop_all())
+        self._stack = resources
 
     @staticmethod
     def _joint_ranges(cal: RobotCalibration | None) -> tuple[list[float], list[float]]:
@@ -724,7 +759,7 @@ class Lite6RealBackend(Backend):
 
     def _check(self, what: str, code: int) -> None:
         if code != 0:
-            raise RobotError("backend_error", f"the Lite 6 controller refused {what} (code {code})", code=code)
+            raise RobotError("backend_error", f"the Lite 6 controller refused {what} (code {code})", sdk_code=code)
 
     def _require_healthy(self) -> None:
         reading = self._reading
@@ -736,15 +771,24 @@ class Lite6RealBackend(Backend):
                 error_code=reading.error_code,
                 warn_code=reading.warn_code,
             )
+        if self._fault is not None:
+            raise RobotError("start_condition_failed", self._fault)
+
+    def _reconnect_arm(self) -> None:
+        self._arm.disconnect()
+        self._arm.connect()
+        if not self._arm.connected or self._arm.device_type != LITE6_DEVICE_TYPE or self._arm.axis != 6:
+            self._arm.disconnect()
+            raise StartupError(f"{self._ip} did not reconnect as a six-axis Lite 6")
 
     def _enable(self) -> None:
         """Make the controller accept moves: motors on, position mode (0), ready state (0). Safe to repeat."""
         self._require_healthy()
-        if not self._enabled:
-            self._check("motion_enable(True)", self._arm.motion_enable(enable=True))
-            self._enabled = True
         code, state = self._arm.get_state()
         self._check("get_state", code)
+        if not self._enabled or state in _STOPPED_STATES:
+            self._enabled = False
+            self._check("motion_enable(True)", self._arm.motion_enable(enable=True))
         # 2 is ready and idle. Anything else (stopped after a stop or at boot) needs position mode and state 0 again.
         if self._arm.mode != 0 or state != 2:
             self._check("set_mode(0)", self._arm.set_mode(0))
@@ -753,15 +797,16 @@ class Lite6RealBackend(Backend):
             self._check("get_state", code)
         if state in _STOPPED_STATES:
             raise RobotError("backend_error", f"the Lite 6 controller stayed in state {state} after set_state(0)")
+        self._enabled = True
 
-    def _send_stop(self) -> None:
-        self._check("set_state(4)", self._arm.set_state(state=4))
+    def _stop_gripper(self) -> None:
+        self._check("stop_lite6_gripper", self._arm.stop_lite6_gripper(sync=False))
+        self._gripper_command = "stopped"
+        self._gripper_off_at = None
 
     def _safe_stop(self) -> None:
-        if not self._enabled:
-            return
         try:
-            self._send_stop()
+            self.stop(["arm"])
         except (RobotError, OSError) as error:
             log.warning("failed to stop the Lite 6 during shutdown: %s", error)
 
@@ -794,8 +839,8 @@ class Lite6RealBackend(Backend):
                 modes=["goal"],
                 controller="lite6_xarm_mode0",
                 assistance=(
-                    "one segment from rest to rest, run as one controller-planned joint move (mode 0) of the "
-                    f"requested duration; {limits_text}"
+                    "mode-0 joint waypoints with optional controller blending; requested timing and the "
+                    f"interior waypoints are approximate and checked against measured feedback; {limits_text}"
                 ),
                 stop_deadline_wall_s=1.5,
                 limits=self._trajectory_limits,
@@ -885,6 +930,7 @@ class Lite6RealBackend(Backend):
             concurrent=[],
             management=management,
             period_s=PERIOD_S,
+            stop_requires_session=False,
         )
 
     def apply(self, activity_id: str, contract: Contract) -> None:
@@ -904,47 +950,60 @@ class Lite6RealBackend(Backend):
             target = list(self._positions)
             for name, value in zip(plan.joints, plan.sample(plan.duration_s)[0], strict=True):
                 target[JOINTS.index(name)] = value
-            self._move_joints(activity_id, target, plan.duration_s, _QUINTIC_K)
+            self._move_joints(activity_id, [_JointSegment(target, plan.duration_s)], shape=MODE0_SMOOTH_SHAPE)
         elif isinstance(action, JointTrajectoryGoal):
-            points = action.points
-            settle = self._trajectory_limits.settle_velocity
-            if len(points) != 2 or points[0].time_s != 0.0 or any(abs(v) > settle for v in points[0].velocities):
-                raise RobotError(
-                    "invalid_request",
-                    "lite6_real runs one rest-to-rest segment per joints.trajectory/1 goal",
-                    parameter="points",
+            slots = [JOINTS.index(name) for name in action.joints]
+            segments = []
+            for i, (start, end) in enumerate(itertools.pairwise(action.points), start=1):
+                target = list(self._positions)
+                for slot, value in zip(slots, end.positions, strict=True):
+                    target[slot] = value
+                radius = action.blend_radius_rad if i < len(action.points) - 1 else None
+                segments.append(
+                    _JointSegment(target=target, duration_s=end.time_s - start.time_s, blend_radius_rad=radius)
                 )
-            target = list(self._positions)
-            for name, value in zip(action.joints, points[-1].positions, strict=True):
-                target[JOINTS.index(name)] = value
-            self._move_joints(activity_id, target, points[-1].time_s, _CUBIC_K)
+            self._move_joints(activity_id, segments, shape=_CUBIC_K)
         elif isinstance(action, ToolPoseGoal):
             self._move_tool(activity_id, action, contract.limits)
         else:
             raise RobotError("unsupported_profile", f"lite6_real does not implement {action.profile}")
 
-    def _move_joints(self, activity_id: str, target: list[float], duration: float, k: float) -> None:
-        for name, value, low, high in zip(JOINTS, target, self._low, self._high, strict=True):
-            if not low <= value <= high:
-                raise RobotError(
-                    "invalid_request", f"{name}={value:.4f} rad is outside {low:g}..{high:g} rad", joint=name
-                )
-        distance = max(abs(t - q) for t, q in zip(target, self._positions, strict=True))
+    def _move_joints(
+        self, activity_id: str, segments: list[_JointSegment], *, shape: float
+    ) -> None:
+        previous = self._positions
+        commands = []
+        for segment in segments:
+            target, duration = segment.target, segment.duration_s
+            for name, value, low, high in zip(JOINTS, target, self._low, self._high, strict=True):
+                if not low <= value <= high:
+                    raise RobotError(
+                        "invalid_request", f"{name}={value:.4f} rad is outside {low:g}..{high:g} rad", joint=name
+                    )
+            distance = max(abs(t - q) for t, q in zip(target, previous, strict=True))
+            if distance > 1e-4 and duration > 0:
+                commands.append((segment, Trapezoid.timed(distance, duration, shape)))
+            previous = target
         self._enable()
-        if distance > 1e-4 and duration > 0:
-            speed, acc = trapezoid_for(distance, duration, k)
+        self._motion = _ArmMove(activity_id, self._time, sum(segment.duration_s for segment in segments))
+        self._still_for = 0.0
+        for index, (segment, trapezoid) in enumerate(commands):
+            radius = segment.blend_radius_rad
+            if radius is not None and index + 1 < len(commands):
+                radius = min(radius, 0.25 * min(trapezoid.distance, commands[index + 1][1].distance))
+            else:
+                radius = None
             self._check(
                 "set_servo_angle",
                 self._arm.set_servo_angle(
-                    angle=target,
-                    speed=min(speed, self._max_joint_speed),
-                    mvacc=min(acc, self._max_joint_acc),
+                    angle=segment.target,
+                    speed=min(trapezoid.speed, self._max_joint_speed),
+                    mvacc=min(trapezoid.acceleration, self._max_joint_acc),
                     is_radian=True,
                     wait=False,
+                    radius=radius,
                 ),
             )
-        self._motion = _ArmMove(activity_id, self._time, duration)
-        self._still_for = 0.0
 
     def _move_tool(self, activity_id: str, action: ToolPoseGoal, limits: ToolPoseLimits) -> None:
         start_m, start_xyzw = self._tool_pose(self._reading)
@@ -958,60 +1017,77 @@ class Lite6RealBackend(Backend):
             raise RobotError(
                 "start_condition_failed", f"the Lite 6 controller has no inverse kinematics for that pose (code {code})"
             )
-        for name, value, low, high in zip(JOINTS, solution, self._low, self._high, strict=False):
+        if len(solution) < len(JOINTS) or not all(math.isfinite(value) for value in solution[:len(JOINTS)]):
+            raise RobotError("backend_error", "the Lite 6 returned an invalid inverse kinematics solution")
+        for name, value, low, high in zip(JOINTS, solution[:len(JOINTS)], self._low, self._high, strict=True):
             if not low <= value <= high:
                 raise RobotError(
                     "start_condition_failed",
                     f"reaching that pose needs {name}={value:.3f} rad, outside {low:g}..{high:g} rad",
                     joint=name,
                 )
-        distance_mm = 1000.0 * math.dist(start_m, action.position_m)
-        speed_mm, acc_mm = trapezoid_for(distance_mm, path.duration_s, _CUBIC_K) if distance_mm > 0.1 else (0.0, 0.0)
-        # A move that only turns the tool still needs a speed; the controller scales rotation with it.
-        speed_mm = max(5.0, min(speed_mm, 1000.0 * self._max_tcp_speed))
-        acc_mm = max(50.0, min(acc_mm, 1000.0 * self._max_tcp_acc))
-        self._enable()
-        self._check(
-            "set_position",
-            self._arm.set_position(
-                x=x, y=y, z=z, roll=roll, pitch=pitch, yaw=yaw, speed=speed_mm, mvacc=acc_mm, is_radian=True, wait=False
-            ),
-        )
-        self._motion = _ArmMove(activity_id, self._time, path.duration_s)
+        if path.trapezoid.distance:
+            self._enable()
+            self._check(
+                "set_position",
+                self._arm.set_position(
+                    x=x, y=y, z=z, roll=roll, pitch=pitch, yaw=yaw,
+                    speed=1000.0 * path.trapezoid.speed, mvacc=1000.0 * path.trapezoid.acceleration,
+                    is_radian=True, wait=False,
+                ),
+            )
+        self._motion = _ArmMove(activity_id, self._time, path.duration_s if path.trapezoid.distance else 0.0)
         self._still_for = 0.0
 
     def stop(self, resources: Sequence[str]) -> None:
         if "arm" not in resources:
             return
-        self._motion = None
+        arm_active = self._enabled or self._motion is not None or self._reading.state in _MOVING_STATES
+        gripper_active = self._gripper and (
+            self._gripper_off_at is not None or self._gripper_command in ("open", "closed")
+        )
         self._still_for = 0.0
-        # Never enabled by us and not moving: there is nothing to stop, and the controller is left as it was.
-        if self._enabled or self._reading.state in _MOVING_STATES:
-            self._send_stop()
+        if (arm_active or gripper_active) and (isinstance(self._reconnect, Future) or not self._arm.connected):
+            raise RobotError("backend_error", "cannot confirm stop while the Lite 6 is disconnected")
+        try:
+            if arm_active:
+                self._check("set_state(4)", self._arm.set_state(state=4))
+                self._enabled = False
+            self._motion = None
+        finally:
+            # Both stops must be attempted even if the first SDK call fails.
+            if gripper_active:
+                self._stop_gripper()
 
     def manage(self, operation: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(self._reconnect, Future) or not self._arm.connected:
+            raise RobotError("backend_error", "wait for the Lite 6 to reconnect before issuing a command")
         if operation == "recover":
-            self._motion = None
-            self._still_for = 0.0
+            if self._reconnect not in (None, "recover"):
+                raise RobotError("backend_error", "wait for the Lite 6 to reconnect before recovery")
             self._check("clean_error", self._arm.clean_error())
             self._check("clean_warn", self._arm.clean_warn())
-            if self._enabled or self._reading.state in _MOVING_STATES:
-                self._send_stop()
+            self.stop(["arm"])
+            self._enabled = False
             code, codes = self._arm.get_err_warn_code()
             self._check("get_err_warn_code", code)
+            self._reconnect = None
             return {"error_code": codes[0], "warn_code": codes[1], "motion_enabled": self._enabled}
         if operation == "motion.enable":
             self._enable()
             return {"motion_enabled": True}
         if self._gripper and operation in ("gripper.open", "gripper.close", "gripper.stop"):
             command = operation.removeprefix("gripper.")
-            send = {
-                "open": self._arm.open_lite6_gripper,
-                "close": self._arm.close_lite6_gripper,
-                "stop": self._arm.stop_lite6_gripper,
-            }[command]
-            self._check(f"{command}_lite6_gripper", send())
-            self._gripper_command = {"open": "open", "close": "closed", "stop": "stopped"}[command]
+            if command == "stop":
+                self._stop_gripper()
+            else:
+                self._require_healthy()
+                send = self._arm.open_lite6_gripper if command == "open" else self._arm.close_lite6_gripper
+                self._gripper_off_at = self._clock.now() + self._gripper_pulse_s
+                self._check(f"{command}_lite6_gripper", send(sync=False))
+                self._gripper_command = "open" if command == "open" else "closed"
+                if not self._gripper_pulse_s:
+                    self._gripper_off_at = None
             return {"gripper_commanded": self._gripper_command, "measured": False}
         raise RobotError("unsupported_operation", f"lite6_real has no management operation {operation!r}")
 
@@ -1075,7 +1151,25 @@ class Lite6RealBackend(Backend):
         self._last = now
         self._time = now - self._started_host
 
-        reading = self._read()
+        context_reset_reason = None
+        if isinstance(reconnect := self._reconnect, Future):
+            if reconnect.done():
+                if (error := reconnect.exception()) is not None:
+                    log.warning("Lite 6 reconnect failed: %s", error)
+                    self._reconnect = now + 3.0
+                else:
+                    self._reconnect = "recover"
+                    context_reset_reason = "lite6_reconnected"
+        elif isinstance(reconnect, float):
+            if now >= reconnect:
+                self._reconnect = self._connections.submit(self._reconnect_arm)
+        elif not self._arm.connected:
+            self._reconnect = now + 3.0
+
+        connected = self._reconnect in (None, "recover") and self._arm.connected
+        if connected and self._gripper_off_at is not None and now >= self._gripper_off_at:
+            self._stop_gripper()
+        reading = self._read() if connected else None
         valid = reading is not None
         activities: dict[str, ActivityStatus] = {}
         if reading is None:
@@ -1086,12 +1180,15 @@ class Lite6RealBackend(Backend):
                 self._velocities = [(q - p) / dt for q, p in zip(reading.positions, self._positions, strict=True)]
             self._positions = list(reading.positions)
             self._reading = reading
+            if reading.error_code or reading.warn_code or reading.state in _STOPPED_STATES:
+                self._enabled = False
             if reading.error_code or reading.warn_code:
                 # Fail closed: nothing measured while the controller reports a fault counts.
                 valid = False
                 self._fault = f"controller error {reading.error_code}, warning {reading.warn_code}"
-                if self._motion is not None:
-                    self._motion = None
+            elif self._reconnect == "recover":
+                valid = False
+                self._fault = "the Lite 6 reconnected; run `manage recover` before moving"
             else:
                 self._fault = None
             moving = reading.state in _MOVING_STATES
@@ -1125,7 +1222,7 @@ class Lite6RealBackend(Backend):
             "velocities": dict(zip(JOINTS, self._velocities, strict=True)),
             "tool": {"frame_id": "world", "position_m": position, "orientation_xyzw": xyzw},
             "controller_state": self._reading.state,
-            "controller_mode": self._arm.mode,
+            "controller_mode": self._arm.mode if connected else None,
             "error_code": self._reading.error_code,
             "warn_code": self._reading.warn_code,
             "motion_enabled": self._enabled,
@@ -1153,6 +1250,7 @@ class Lite6RealBackend(Backend):
             holding={"arm": dict(zip(JOINTS, self._positions, strict=True))},
             transforms=transforms,
             lag_s=0.0,
+            context_reset_reason=context_reset_reason,
         )
 
     def close(self) -> None:
