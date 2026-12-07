@@ -309,6 +309,7 @@ class _FFmpegCamera:
 
     IDLE_S = 2.0
     STALE_S = 2.0
+    STARTUP_S = 6.0
 
     def __init__(self, device: str, width: int, height: int, fps: int, clock: Clock, command: list[str]) -> None:
         self.device, self.width, self.height, self.fps = device, width, height, fps
@@ -366,6 +367,7 @@ class _FFmpegCamera:
             raise RuntimeError("ffmpeg stdout was not piped")
         buf = bytearray()
         last_frame = self._clock.now()
+        got_frame = False
         while True:
             with self._condition:
                 now = self._clock.now()
@@ -373,7 +375,8 @@ class _FFmpegCamera:
                     self._latest = None
                     self._condition.notify_all()
                     return
-            if now - last_frame >= self.STALE_S:
+            stale_limit = self.STALE_S if got_frame else self.STARTUP_S
+            if now - last_frame >= stale_limit:
                 raise OSError(f"camera {self.device!r} stopped delivering fresh frames")
             ready, _, _ = select.select([stdout], [], [], 0.2)
             if not ready:
@@ -393,21 +396,23 @@ class _FFmpegCamera:
                     break
                 frame = bytes(buf[:end + 2])
                 del buf[:end + 2]
+                got_frame = True
                 last_frame = self._clock.now()
                 with self._condition:
                     self._latest = (frame, last_frame)
                     self._condition.notify_all()
 
-    def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]:
+    def latest(self, timeout_s: float | None = None) -> tuple[bytes, float]:
         with self._condition:
             self._error = None
-            self._requested_until = self._clock.now() + max(self.IDLE_S, timeout_s)
+            wait_s = (self.STARTUP_S if self._latest is None else 3.0) if timeout_s is None else timeout_s
+            self._requested_until = self._clock.now() + max(self.IDLE_S, wait_s)
             self._condition.notify_all()
             self._condition.wait_for(
                 lambda: self._closing or self._error is not None or (
                     self._latest is not None and self._clock.now() - self._latest[1] < self.STALE_S
                 ),
-                timeout=timeout_s,
+                timeout=wait_s,
             )
             if self._error is not None:
                 raise RobotError("backend_error", self._error)

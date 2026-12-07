@@ -713,6 +713,34 @@ threading.Event().wait()
             assert camera._condition.wait_for(lambda: camera._latest is None, timeout=1.0)
 
 
+def test_camera_allows_slow_avfoundation_cold_start_before_first_frame(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    clock = ManualClock()
+    gate = tmp_path / "gate"
+    command = [sys.executable, "-c", '''
+import sys, time
+from pathlib import Path
+gate = Path(sys.argv[1])
+while not gate.exists():
+    time.sleep(0.01)
+sys.stdout.buffer.write(bytes.fromhex("ffd8ffd9"))
+sys.stdout.flush()
+time.sleep(5)
+''', str(gate)]
+    with lite6_real._FFmpegCamera("fake", 64, 48, 30, clock, command) as camera:
+        result: list[tuple[bytes, float]] = []
+        worker = threading.Thread(target=lambda: result.append(camera.latest()))
+        worker.start()
+        time.sleep(0.05)
+        clock.t += 3.5  # past STALE_S (2.0 s) but within STARTUP_S (6.0 s)
+        time.sleep(0.25)
+        gate.write_text("go")
+        worker.join(timeout=2.0)
+        assert result == [(bytes.fromhex("ffd8ffd9"), clock.t)]
+
+
 def test_lite6_can_queue_blended_waypoints(tmp_path: Path) -> None:
     clock = ManualClock()
     arm = FakeXArm(clock)
