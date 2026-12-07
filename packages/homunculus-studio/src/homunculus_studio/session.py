@@ -29,8 +29,10 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, Self
 
 import numpy as np
+from PIL import Image
 
 from homunculus import rigs
+from homunculus.cameras import dumps_camera_rig_toml, save_camera_rig
 from homunculus.client import RobotClient, Target, TargetStore, default_home
 from homunculus.journal import Journal
 from homunculus.kinematics import compose_tf, resolve_transform, rotate_vec, unproject
@@ -80,6 +82,7 @@ class LocalLaunch:
 
     rig: str | None = None
     scene: Path | None = None
+    cameras: Path | None = None
     mount: str | None = None
     mount_pos: list[float] | None = None
     mount_quat: list[float] | None = None
@@ -231,11 +234,48 @@ class _Driver(Protocol):
 
     def sim_time_s(self) -> float: ...
 
+    def cameras_state(self) -> dict[str, Any]: ...
+
+    def check_visibility(
+        self, point_world_m: Sequence[float], *, use_preview: bool = False
+    ) -> list[dict[str, Any]]: ...
+
+    def export_cameras(self, *, replace: bool = False, out_path: Path) -> dict[str, Any]: ...
+
+    def capture_preview_frame(self, camera: str) -> tuple[CameraImage, bytes] | None: ...
+
 
 def _observation_time_s(obs: Observation) -> float:
     for sample in obs.samples.values():
         return round(int(sample.capture_time_ns) / 1e9, 4)
     return 0.0
+
+
+def _depth_npy_to_png_b64(depth_bytes: bytes) -> str | None:
+    """Render metric float32 `.npy` depth into a compact false-color PNG preview for Studio PiP."""
+    try:
+        arr = np.load(io.BytesIO(depth_bytes), allow_pickle=False)
+    except Exception:
+        return None
+    if arr.ndim != 2 or arr.size == 0:
+        return None
+    valid = np.isfinite(arr) & (arr > 0.0)
+    rgb = np.zeros((*arr.shape, 3), dtype=np.uint8)
+    if np.any(valid):
+        lo = float(np.percentile(arr[valid], 2))
+        hi = float(np.percentile(arr[valid], 98))
+        span = max(hi - lo, 1e-3)
+        # Near = warm cyan/yellow, Far = deep blue; invalid/blind-zone = dark charcoal.
+        t = np.clip((arr - lo) / span, 0.0, 1.0)
+        r = np.where(valid, (1.0 - t) * 235.0 + 15.0, 18.0)
+        g = np.where(valid, np.sin(t * np.pi) * 210.0 + (1.0 - t) * 45.0, 22.0)
+        b = np.where(valid, t * 220.0 + 35.0, 32.0)
+        rgb[:, :, 0] = np.clip(r, 0, 255).astype(np.uint8)
+        rgb[:, :, 1] = np.clip(g, 0, 255).astype(np.uint8)
+        rgb[:, :, 2] = np.clip(b, 0, 255).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def _unproject_from_depth_or_plane(
@@ -552,6 +592,49 @@ class _LocalDriver:
         self._backend.studio_copy_frame(self._scratch_data)
         return self._hooks.telemetry(model, self._scratch_data), self._hooks.grade_preview(model, self._scratch_data)
 
+    def cameras_state(self) -> dict[str, Any]:
+        fn = getattr(self._backend, "studio_cameras", None)
+        if callable(fn):
+            return fn()
+        desc = self._runtime.describe()
+        return {
+            "cameras": [
+                {"name": s.id, "role": "robot" if s.kind == "camera" else "spectator"}
+                for s in desc.sensors
+                if s.kind in ("camera", "spectator_camera")
+            ],
+            "parent_frames": list(desc.frames),
+            "presets": [],
+            "free_slots": 0,
+        }
+
+    def check_visibility(self, point_world_m: Sequence[float], *, use_preview: bool = False) -> list[dict[str, Any]]:
+        fn = getattr(self._backend, "studio_check_visibility", None)
+        if not callable(fn):
+            return []
+        return fn(point_world_m, preview_data=self._scratch_data if use_preview else None)
+
+    def export_cameras(self, *, replace: bool = False, out_path: Path) -> dict[str, Any]:
+        fn = getattr(self._backend, "studio_camera_rig", None)
+        if not callable(fn):
+            raise RobotError("unsupported_operation", "this backend does not support exporting cameras.toml")
+        rig = fn(replace=replace)
+        header = (
+            f"Exported from homunculus studio for {self._robot_id!r} — "
+            "pass with `--cameras` to MuJoCo, Studio, custom forks, or real robots"
+        )
+        saved = save_camera_rig(rig, out_path, header_comment=header)
+        return {
+            "path": str(saved),
+            "toml_text": dumps_camera_rig_toml(rig, header_comment=header),
+            "camera_count": len(rig.cameras),
+            "replace": rig.replace,
+        }
+
+    def capture_preview_frame(self, camera: str) -> tuple[CameraImage, bytes] | None:
+        frame = self._runtime.video_frame(camera)
+        return frame.image, frame.data
+
 
 @contextmanager
 def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) -> Iterator[_LocalDriver]:
@@ -563,7 +646,10 @@ def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) ->
         clock_mode: Literal["stepped", "realtime"] = spec.clock_mode
         manual_clock: ManualClock | None = None
         if spec.backend is not None:
-            backends = _load_custom_backends(spec.backend, spec.backend_args)
+            b_args = dict(spec.backend_args)
+            if spec.cameras is not None and "cameras" not in b_args:
+                b_args["cameras"] = str(spec.cameras)
+            backends = _load_custom_backends(spec.backend, b_args)
             for b in backends.values():
                 resources.enter_context(b)
             if spec.robot_id is not None:
@@ -597,11 +683,13 @@ def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) ->
                 MujocoBackend(
                     clock,
                     folder,
+                    robot_id=rid,
                     smooth=spec.smooth,
                     scene=spec.scene,
                     mount=spec.mount,
                     mount_pos=spec.mount_pos,
                     mount_quat=spec.mount_quat,
+                    cameras=spec.cameras,
                     clock_mode=clock_mode,
                     authoring=True,
                     hooks=hooks,
@@ -647,6 +735,7 @@ def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) ->
             has_grader=bool(hooks and hooks.has_grader),
             has_anchors=bool(hooks and hooks.has_anchors),
             has_perturbations=bool(hooks and hooks.has_perturbations and "studio.apply_perturbation" in ops),
+            has_cameras={"studio.set_camera", "studio.remove_camera"} <= ops,
             clock_mode=clock_mode,
         )
         yield _LocalDriver(
@@ -756,6 +845,28 @@ class _RemoteDriver:
 
     def task_snapshots(self) -> tuple[dict[str, Any], dict[str, Any]]:
         return {}, {}
+
+    def cameras_state(self) -> dict[str, Any]:
+        desc = self._client.describe()
+        return {
+            "cameras": [
+                {"name": s.id, "role": "robot" if s.kind == "camera" else "spectator"}
+                for s in desc.sensors
+                if s.kind in ("camera", "spectator_camera")
+            ],
+            "parent_frames": list(desc.frames),
+            "presets": [],
+            "free_slots": 0,
+        }
+
+    def check_visibility(self, point_world_m: Sequence[float], *, use_preview: bool = False) -> list[dict[str, Any]]:
+        return []
+
+    def export_cameras(self, *, replace: bool = False, out_path: Path) -> dict[str, Any]:
+        raise RobotError("unsupported_operation", "camera config export requires a local Studio backend")
+
+    def capture_preview_frame(self, camera: str) -> tuple[CameraImage, bytes] | None:
+        return None
 
 
 def _safe_close_remote_session(client: RobotClient) -> None:
@@ -939,6 +1050,7 @@ class StudioSession:
             "capabilities": self.capabilities.model_dump(),
             "description": desc.model_dump(),
             "observation": obs.model_dump(),
+            "cameras": self._driver.cameras_state(),
             "sim_time_s": _observation_time_s(obs),
             "active_node_id": self.active_node_id,
             "nodes": list(self.nodes.values()),
@@ -992,6 +1104,7 @@ class StudioSession:
         position_m: Sequence[float] | None = None,
         orientation_xyzw: Sequence[float] | None = None,
         joint_positions: Mapping[str, float] | None = None,
+        check_point_m: Sequence[float] | None = None,
     ) -> dict[str, Any]:
         result, frame = self._driver.preview(
             target=target,
@@ -999,10 +1112,57 @@ class StudioSession:
             orientation_xyzw=orientation_xyzw,
             joint_positions=joint_positions,
         )
+        vis_point = check_point_m
+        if vis_point is None:
+            if target and target in result.tool_poses:
+                vis_point = result.tool_poses[target].position_m
+            elif result.tool_poses:
+                vis_point = next(iter(result.tool_poses.values())).position_m
+        visibility = self._driver.check_visibility(vis_point, use_preview=True) if vis_point is not None else []
         return {
             "preview": result.model_dump(),
+            "visibility": visibility,
             "frame_b64": base64.b64encode(frame).decode("ascii") if frame is not None else None,
         }
+
+    def cameras_state(self) -> dict[str, Any]:
+        return self._driver.cameras_state()
+
+    def set_camera(self, name: str, spec: dict[str, Any]) -> dict[str, Any]:
+        if not self.capabilities.has_cameras:
+            raise RobotError("unsupported_operation", "this backend does not support live camera editing")
+        op = self._driver.execute_manage("studio.set_camera", {"name": name, "spec": spec})
+        if op.state != "succeeded":
+            raise RobotError("invalid_request", f"studio.set_camera failed: {op.error}")
+        frame = self._driver.pack_live_frame()
+        return {
+            "camera": op.outcome,
+            "cameras": self._driver.cameras_state(),
+            "description": self._driver.describe().model_dump(),
+            "frame_b64": base64.b64encode(frame).decode("ascii") if frame is not None else None,
+        }
+
+    def remove_camera(self, name: str) -> dict[str, Any]:
+        if not self.capabilities.has_cameras:
+            raise RobotError("unsupported_operation", "this backend does not support live camera editing")
+        op = self._driver.execute_manage("studio.remove_camera", {"name": name})
+        if op.state != "succeeded":
+            raise RobotError("invalid_request", f"studio.remove_camera failed: {op.error}")
+        self.latest_captures.pop(name, None)
+        frame = self._driver.pack_live_frame()
+        return {
+            "removed": name,
+            "cameras": self._driver.cameras_state(),
+            "description": self._driver.describe().model_dump(),
+            "frame_b64": base64.b64encode(frame).decode("ascii") if frame is not None else None,
+        }
+
+    def check_visibility(self, point_world_m: Sequence[float], *, use_preview: bool = False) -> list[dict[str, Any]]:
+        return self._driver.check_visibility(point_world_m, use_preview=use_preview)
+
+    def export_cameras(self, *, replace: bool = False, out_path: Path | None = None) -> dict[str, Any]:
+        target = out_path if out_path is not None else (self.session_dir / "exports" / "cameras.toml")
+        return self._driver.export_cameras(replace=replace, out_path=target)
 
     def execute_action(
         self,
@@ -1075,6 +1235,36 @@ class StudioSession:
         return node, op
 
     def observe_camera(self, camera: str, *, record_step: bool = False) -> dict[str, Any]:
+        desc = self._driver.describe()
+        sensor_info = next((s for s in desc.sensors if s.id == camera), None)
+        if sensor_info is not None and sensor_info.kind == "spectator_camera" and not record_step:
+            preview = self._driver.capture_preview_frame(camera)
+            if preview is None:
+                raise RobotError("unsupported_sensor", f"spectator camera {camera!r} preview is unavailable")
+            rgb_img, rgb_raw = preview
+            obs, _ = self._driver.observe()
+            self.latest_captures[camera] = CachedCapture(
+                camera=camera,
+                observation=obs,
+                rgb_image=rgb_img,
+                rgb_bytes=rgb_raw,
+                depth_bytes=None,
+            )
+            return {
+                "camera": camera,
+                "role": "spectator",
+                "media_type": rgb_img.media_type,
+                "width": rgb_img.width,
+                "height": rgb_img.height,
+                "focal_px": rgb_img.focal_px,
+                "principal_px": rgb_img.principal_px,
+                "rgb_b64": base64.b64encode(rgb_raw).decode("ascii"),
+                "has_depth": False,
+                "depth_b64": None,
+                "detections": [],
+                "node": None,
+            }
+
         obs, img_bytes = self._driver.observe([camera])
         rgb_img = next((img for img in obs.images if img.kind == "rgb"), None)
         if rgb_img is None:
@@ -1082,6 +1272,7 @@ class StudioSession:
         depth_img = next((img for img in obs.images if img.kind == "depth"), None)
         rgb_raw = img_bytes[rgb_img.handle]
         depth_raw = img_bytes[depth_img.handle] if depth_img is not None else None
+        depth_b64 = _depth_npy_to_png_b64(depth_raw) if depth_raw is not None else None
 
         capture = CachedCapture(
             camera=camera,
@@ -1117,11 +1308,15 @@ class StudioSession:
 
         return {
             "camera": camera,
+            "role": "robot",
             "media_type": rgb_img.media_type,
             "width": rgb_img.width,
             "height": rgb_img.height,
+            "focal_px": rgb_img.focal_px,
+            "principal_px": rgb_img.principal_px,
             "rgb_b64": base64.b64encode(rgb_raw).decode("ascii"),
             "has_depth": depth_raw is not None,
+            "depth_b64": depth_b64,
             "detections": detections,
             "node": node_out,
         }

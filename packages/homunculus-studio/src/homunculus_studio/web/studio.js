@@ -34,8 +34,18 @@ const state = {
   busy: false,
   previewTimer: null,
   cliTimer: null,
+  camEditTimer: null,
   obsMeta: null,
+  obsModality: 'rgb',
   lastClickWorld: null,
+  // Camera rig workbench state
+  camerasData: null,
+  selectedCamera: null,
+  gizmoMode: 'robot', // 'robot' | 'cam-pos' | 'cam-aim'
+  camFrustums: {},
+  camAimLine: null,
+  showFrustums: true,
+  agentPov: false,
 };
 
 function setStatus(msg) {
@@ -116,6 +126,13 @@ function makeLine(color) {
 const clickReticle = makeMarker(0xf43f5e, 0.015, 0.95);
 clickReticle.visible = false;
 
+const camPosMarker = makeMarker(0x38bdf8, 0.020, 0.92);
+camPosMarker.visible = false;
+const camAimMarker = makeMarker(0xfbbf24, 0.016, 0.95);
+camAimMarker.visible = false;
+state.camAimLine = makeLine(0xfbbf24);
+state.camAimLine.visible = false;
+
 const gizmo = new TransformControls(camera, renderer.domElement);
 gizmo.setSize(0.7);
 scene.add(gizmo.getHelper());
@@ -123,9 +140,14 @@ gizmo.addEventListener('dragging-changed', (ev) => {
   orbit.enabled = !ev.value;
 });
 gizmo.addEventListener('objectChange', () => {
-  syncPoseInputsFromGizmo();
-  schedulePreview('pose');
-  scheduleCliPreview('pose');
+  if (state.gizmoMode === 'robot') {
+    syncPoseInputsFromGizmo();
+    schedulePreview('pose');
+    scheduleCliPreview('pose');
+  } else if (state.gizmoMode === 'cam-pos' || state.gizmoMode === 'cam-aim') {
+    syncCameraInputsFromGizmo();
+    scheduleCameraCommit();
+  }
 });
 
 function resizeRenderer() {
@@ -264,11 +286,114 @@ async function load3DScene() {
   const sel = el('sel-view-cam');
   sel.innerHTML = '<option value="__orbit__">Orbit (Free)</option>';
   for (const c of meta.cameras || []) {
+    if (c.is_slot) continue;
     const opt = document.createElement('option');
     opt.value = String(c.id);
     opt.textContent = c.name;
     sel.appendChild(opt);
   }
+}
+
+function buildFrustumObject(camMeta, isSelected) {
+  const group = new THREE.Group();
+  const [w, h] = camMeta.resolution || [640, 480];
+  const [fx, fy] = camMeta.focal_px || [520, 520];
+  const [cx, cy] = camMeta.principal_px || [w / 2, h / 2];
+  const dRange = camMeta.depth_range_m || [0.10, 5.0];
+  const nearM = Math.max(0.04, Math.min(0.25, dRange[0]));
+  const farM = Math.max(nearM + 0.15, Math.min(0.65, dRange[1]));
+
+  const cornersPx = [[0, 0], [w, 0], [w, h], [0, h]];
+  const nearPts = cornersPx.map(([u, v]) => new THREE.Vector3(((u - cx) / fx) * nearM, ((v - cy) / fy) * nearM, nearM));
+  const farPts = cornersPx.map(([u, v]) => new THREE.Vector3(((u - cx) / fx) * farM, ((v - cy) / fy) * farM, farM));
+  const origin = new THREE.Vector3(0, 0, 0);
+
+  const color = isSelected ? 0xfbbf24 : (camMeta.role === 'robot' ? 0x38bdf8 : 0x64748b);
+  const frustumPts = [];
+  for (let i = 0; i < 4; i++) {
+    const nxt = (i + 1) % 4;
+    frustumPts.push(origin, farPts[i]);
+    frustumPts.push(farPts[i], farPts[nxt]);
+  }
+  const fGeo = new THREE.BufferGeometry().setFromPoints(frustumPts);
+  const fMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: isSelected ? 0.95 : 0.58 });
+  group.add(new THREE.LineSegments(fGeo, fMat));
+
+  // Near-plane / minimum depth blind-zone quad
+  const nearSegs = [];
+  for (let i = 0; i < 4; i++) {
+    nearSegs.push(nearPts[i], nearPts[(i + 1) % 4]);
+  }
+  const nGeo = new THREE.BufferGeometry().setFromPoints(nearSegs);
+  const nColor = camMeta.depth ? 0xf43f5e : color;
+  group.add(new THREE.LineSegments(nGeo, new THREE.LineBasicMaterial({ color: nColor, transparent: true, opacity: 0.75 })));
+
+  // Small camera lens marker + optical +Z arrow (blue) and +Y down tick (green)
+  const body = new THREE.Mesh(
+    new THREE.BoxGeometry(0.028, 0.020, 0.032),
+    new THREE.MeshBasicMaterial({ color, wireframe: !isSelected, transparent: true, opacity: 0.85 })
+  );
+  body.position.set(0, 0, -0.016);
+  group.add(body);
+
+  const axisGeo = new THREE.BufferGeometry().setFromPoints([
+    origin, new THREE.Vector3(0.06, 0, 0),
+    origin, new THREE.Vector3(0, 0.06, 0),
+    origin, new THREE.Vector3(0, 0, 0.10),
+  ]);
+  const axisCols = new Float32Array([
+    1, 0.3, 0.3, 1, 0.3, 0.3,
+    0.2, 0.9, 0.4, 0.2, 0.9, 0.4,
+    0.2, 0.7, 1, 0.2, 0.7, 1,
+  ]);
+  axisGeo.setAttribute('color', new THREE.BufferAttribute(axisCols, 3));
+  group.add(new THREE.LineSegments(axisGeo, new THREE.LineBasicMaterial({ vertexColors: true })));
+  return group;
+}
+
+function rebuildCameraFrustums() {
+  for (const obj of Object.values(state.camFrustums)) {
+    scene.remove(obj);
+  }
+  state.camFrustums = {};
+  if (!state.camerasData || !state.bootstrap?.capabilities?.has_3d_scene) return;
+  for (const camMeta of state.camerasData.cameras || []) {
+    const grp = buildFrustumObject(camMeta, camMeta.name === state.selectedCamera);
+    grp.visible = state.showFrustums;
+    scene.add(grp);
+    state.camFrustums[camMeta.name] = grp;
+  }
+  updateCameraFrustumTransforms();
+}
+
+const _camOptMat = new THREE.Matrix4();
+function updateCameraFrustumTransforms() {
+  if (!state.camerasData) return;
+  for (const camMeta of state.camerasData.cameras || []) {
+    const grp = state.camFrustums[camMeta.name];
+    if (!grp) continue;
+    grp.visible = state.showFrustums;
+    const cid = camMeta.cam_id;
+    if (state.lastCams && cid != null && (cid + 1) * 12 <= state.lastCams.length) {
+      const o = cid * 12;
+      const px = state.lastCams[o], py = state.lastCams[o + 1], pz = state.lastCams[o + 2];
+      // MuJoCo cam_xmat columns -> optical columns = [+col0, -col1, -col2]
+      _camOptMat.set(
+        state.lastCams[o + 3], -state.lastCams[o + 4], -state.lastCams[o + 5], 0,
+        state.lastCams[o + 6], -state.lastCams[o + 7], -state.lastCams[o + 8], 0,
+        state.lastCams[o + 9], -state.lastCams[o + 10], -state.lastCams[o + 11], 0,
+        0, 0, 0, 1
+      );
+      grp.position.set(px, py, pz);
+      grp.quaternion.setFromRotationMatrix(_camOptMat);
+    } else if (camMeta.world_position_m && camMeta.world_orientation_xyzw) {
+      const p = camMeta.world_position_m;
+      const q = camMeta.world_orientation_xyzw;
+      grp.position.set(p[0], p[1], p[2]);
+      grp.quaternion.set(q[0], q[1], q[2], q[3]);
+    }
+  }
+  updateCameraGizmoHandles();
 }
 
 const _mat4 = new THREE.Matrix4();
@@ -324,20 +449,22 @@ function applyFrameBytes(b64) {
   }
 
   state.lastCams = cams;
+  updateCameraFrustumTransforms();
   const viewCam = el('sel-view-cam').value;
   if (viewCam !== '__orbit__') applyCameraPreset(parseInt(viewCam, 10));
 }
 
 function applyCameraPreset(camIdx) {
   if (!state.lastCams || !state.sceneMeta) return;
-  const camSpec = state.sceneMeta.cameras[camIdx];
+  const activeMeta = (state.camerasData?.cameras || []).find((c) => c.cam_id === camIdx);
+  const camSpec = activeMeta || state.sceneMeta.cameras[camIdx];
   if (!camSpec) return;
   const o = camIdx * 12;
   const cx = state.lastCams[o], cy = state.lastCams[o + 1], cz = state.lastCams[o + 2];
   // MuJoCo camera looks along -Z column of cam_xmat (cols 2,5,8), up is +Y column (cols 1,4,7).
   const look = new THREE.Vector3(-state.lastCams[o + 5], -state.lastCams[o + 8], -state.lastCams[o + 11]);
   const up = new THREE.Vector3(state.lastCams[o + 4], state.lastCams[o + 7], state.lastCams[o + 10]);
-  camera.fov = camSpec.fovy || 45;
+  camera.fov = camSpec.fovy_deg || camSpec.fovy || 45;
   camera.position.set(cx, cy, cz);
   camera.up.copy(up);
   orbit.target.set(cx + look.x * 0.8, cy + look.y * 0.8, cz + look.z * 0.8);
@@ -459,13 +586,10 @@ function setupDynamicControls(desc, caps) {
   // 5. Mobile Base
   if (state.baseBinding) el('sec-base').hidden = false;
 
-  // 6. Cameras
-  const cams = (desc.sensors || []).filter((s) => s.kind === 'camera');
-  if (cams.length > 0) {
-    el('sec-cameras').hidden = false;
-    const sel = el('sel-obs-cam');
-    sel.innerHTML = '';
-    for (const c of cams) sel.add(new Option(c.id, c.id));
+  // 6. Cameras & live workbench
+  refreshCameraSelectors(desc);
+  if (caps.has_cameras) {
+    el('sec-camera-rig').hidden = false;
   }
 
   // 7. Task HUD & perturbations
@@ -500,11 +624,356 @@ function selectPoseTarget(targetName) {
   spd.max = binding.limits.max_speed_m_s;
   spd.value = binding.limits.default_speed_m_s;
 
-  if (state.bootstrap.capabilities.has_3d_scene && state.targetMarkers[targetName]) {
+  if (state.bootstrap.capabilities.has_3d_scene && state.targetMarkers[targetName] && state.gizmoMode === 'robot') {
     gizmo.attach(state.targetMarkers[targetName]);
   }
   syncPoseInputsFromGizmo();
   scheduleCliPreview('pose');
+}
+
+// ---------------------------------------------------------------------------
+// Unified Camera Workbench (3D Frustums, Gizmo Placement, Optics & Occlusion)
+// ---------------------------------------------------------------------------
+function refreshCameraSelectors(desc) {
+  const allCams = (desc.sensors || []).filter((s) => s.kind === 'camera' || s.kind === 'spectator_camera');
+  el('sec-cameras').hidden = allCams.length === 0;
+  const obsSel = el('sel-obs-cam');
+  const prevObs = obsSel.value;
+  obsSel.innerHTML = '';
+  for (const c of allCams) {
+    const tag = c.kind === 'spectator_camera' ? `${c.id} (spectator)` : c.id;
+    obsSel.add(new Option(tag, c.id));
+  }
+  if (prevObs && allCams.some((c) => c.id === prevObs)) obsSel.value = prevObs;
+
+  // Refresh viewport camera dropdown from live camerasData
+  if (state.camerasData) {
+    const viewSel = el('sel-view-cam');
+    const prevView = viewSel.value;
+    viewSel.innerHTML = '<option value="__orbit__">Orbit (Free)</option>';
+    for (const c of state.camerasData.cameras || []) {
+      if (c.cam_id != null) viewSel.add(new Option(c.name, String(c.cam_id)));
+    }
+    if ([...viewSel.options].some((o) => o.value === prevView)) viewSel.value = prevView;
+  }
+
+  // Refresh pose-frame dropdown with updated camera frames
+  const poseBinding = (desc.profiles || []).find(
+    (b) => b.profile === 'tool.pose.linear/1' && b.target === state.activePoseTarget
+  );
+  if (poseBinding) {
+    const fSel = el('pose-frame');
+    const prevFrame = fSel.value;
+    fSel.innerHTML = '';
+    for (const f of poseBinding.limits.frames || ['world']) fSel.add(new Option(f, f));
+    if (prevFrame && (poseBinding.limits.frames || []).includes(prevFrame)) fSel.value = prevFrame;
+  }
+}
+
+function getSelectedCamMeta() {
+  if (!state.camerasData || !state.selectedCamera) return null;
+  return (state.camerasData.cameras || []).find((c) => c.name === state.selectedCamera) || null;
+}
+
+function getParentWorldTransform(camMeta) {
+  // Compute world_T_parent = world_T_cam * inv(parent_T_cam) from live camera pose.
+  const pPos = new THREE.Vector3(0, 0, 0);
+  const pQuat = new THREE.Quaternion(0, 0, 0, 1);
+  if (!camMeta || camMeta.parent_frame === 'world') return { pos: pPos, quat: pQuat };
+  const grp = state.camFrustums[camMeta.name];
+  const wPos = grp ? grp.position.clone() : new THREE.Vector3(...(camMeta.world_position_m || [0, 0, 0]));
+  const wQuat = grp ? grp.quaternion.clone() : new THREE.Quaternion(...(camMeta.world_orientation_xyzw || [0, 0, 0, 1]));
+  const lPos = new THREE.Vector3(...(camMeta.position_m || [0, 0, 0]));
+  const lQuat = new THREE.Quaternion(...(camMeta.orientation_xyzw || [0, 0, 0, 1]));
+  const invLQuat = lQuat.clone().invert();
+  pQuat.copy(wQuat).multiply(invLQuat);
+  pPos.copy(wPos).sub(lPos.clone().applyQuaternion(pQuat));
+  return { pos: pPos, quat: pQuat };
+}
+
+function setGizmoMode(mode) {
+  state.gizmoMode = mode;
+  el('btn-mode-robot').classList.toggle('active', mode === 'robot');
+  el('btn-mode-cam-pos').classList.toggle('active', mode === 'cam-pos');
+  el('btn-mode-cam-aim').classList.toggle('active', mode === 'cam-aim');
+  if (!state.bootstrap?.capabilities?.has_3d_scene) return;
+  if (mode === 'robot') {
+    camPosMarker.visible = false;
+    camAimMarker.visible = false;
+    state.camAimLine.visible = false;
+    if (state.activePoseTarget && state.targetMarkers[state.activePoseTarget]) {
+      gizmo.attach(state.targetMarkers[state.activePoseTarget]);
+    } else {
+      gizmo.detach();
+    }
+  } else {
+    updateCameraGizmoHandles();
+    const camMeta = getSelectedCamMeta();
+    if (!camMeta) {
+      gizmo.detach();
+      return;
+    }
+    camPosMarker.visible = true;
+    camAimMarker.visible = true;
+    state.camAimLine.visible = true;
+    gizmo.attach(mode === 'cam-pos' ? camPosMarker : camAimMarker);
+  }
+}
+
+function updateCameraGizmoHandles() {
+  const camMeta = getSelectedCamMeta();
+  if (!camMeta || state.gizmoMode === 'robot') return;
+  const grp = state.camFrustums[camMeta.name];
+  const wPos = grp ? grp.position.clone() : new THREE.Vector3(...(camMeta.world_position_m || [0, 0, 0]));
+  const wQuat = grp ? grp.quaternion.clone() : new THREE.Quaternion(...(camMeta.world_orientation_xyzw || [0, 0, 0, 1]));
+  if (state.gizmoMode !== 'cam-pos' || !gizmo.dragging) {
+    camPosMarker.position.copy(wPos);
+    camPosMarker.quaternion.copy(wQuat);
+  }
+  const { pos: parPos, quat: parQuat } = getParentWorldTransform(camMeta);
+  let aimWorld;
+  if (camMeta.look_at_m) {
+    aimWorld = new THREE.Vector3(...camMeta.look_at_m).applyQuaternion(parQuat).add(parPos);
+  } else {
+    aimWorld = new THREE.Vector3(0, 0, 0.55).applyQuaternion(wQuat).add(wPos);
+  }
+  if (state.gizmoMode !== 'cam-aim' || !gizmo.dragging) {
+    camAimMarker.position.copy(aimWorld);
+  }
+  state.camAimLine.geometry.setFromPoints([camPosMarker.position, camAimMarker.position]);
+}
+
+function syncCameraInputsFromGizmo() {
+  const camMeta = getSelectedCamMeta();
+  if (!camMeta) return;
+  const { pos: parPos, quat: parQuat } = getParentWorldTransform(camMeta);
+  const invParQuat = parQuat.clone().invert();
+  const localPos = camPosMarker.position.clone().sub(parPos).applyQuaternion(invParQuat);
+  const localAim = camAimMarker.position.clone().sub(parPos).applyQuaternion(invParQuat);
+  el('cam-px').value = localPos.x.toFixed(4);
+  el('cam-py').value = localPos.y.toFixed(4);
+  el('cam-pz').value = localPos.z.toFixed(4);
+  el('cam-ax').value = localAim.x.toFixed(4);
+  el('cam-ay').value = localAim.y.toFixed(4);
+  el('cam-az').value = localAim.z.toFixed(4);
+  state.camAimLine.geometry.setFromPoints([camPosMarker.position, camAimMarker.position]);
+}
+
+function syncCameraEditorPanel() {
+  if (!state.camerasData) return;
+  const cams = state.camerasData.cameras || [];
+  const tabs = el('cam-tabs');
+  tabs.innerHTML = '';
+  for (const c of cams) {
+    const btn = document.createElement('button');
+    btn.className = 'btn sm' + (c.name === state.selectedCamera ? ' active' : '');
+    btn.textContent = c.role === 'spectator' ? `${c.name} (spec)` : c.name;
+    btn.addEventListener('click', () => {
+      state.selectedCamera = c.name;
+      syncCameraEditorPanel();
+      rebuildCameraFrustums();
+      if (state.gizmoMode !== 'robot') setGizmoMode(state.gizmoMode);
+      el('sel-obs-cam').value = c.name;
+    });
+    tabs.appendChild(btn);
+  }
+
+  const parSel = el('cam-parent');
+  parSel.innerHTML = '';
+  for (const f of state.camerasData.parent_frames || ['world']) parSel.add(new Option(f, f));
+
+  const preSel = el('cam-preset');
+  preSel.innerHTML = '<option value="">Custom FOV / Pinhole</option>';
+  for (const p of state.camerasData.presets || []) {
+    preSel.add(new Option(`${p.name} (${p.native_fovx_deg.toFixed(0)}x${p.native_fovy_deg.toFixed(0)})`, p.name));
+  }
+
+  const cam = getSelectedCamMeta();
+  el('btn-cam-remove').disabled = !cam;
+  if (!cam) return;
+
+  el('cam-role').value = cam.role || 'robot';
+  el('cam-parent').value = cam.parent_frame || 'world';
+  el('cam-px').value = Number(cam.position_m[0]).toFixed(4);
+  el('cam-py').value = Number(cam.position_m[1]).toFixed(4);
+  el('cam-pz').value = Number(cam.position_m[2]).toFixed(4);
+
+  let aim = cam.look_at_m;
+  if (!aim) {
+    const q = new THREE.Quaternion(...cam.orientation_xyzw);
+    const fwd = new THREE.Vector3(0, 0, 0.55).applyQuaternion(q);
+    aim = [cam.position_m[0] + fwd.x, cam.position_m[1] + fwd.y, cam.position_m[2] + fwd.z];
+  }
+  el('cam-ax').value = Number(aim[0]).toFixed(4);
+  el('cam-ay').value = Number(aim[1]).toFixed(4);
+  el('cam-az').value = Number(aim[2]).toFixed(4);
+  el('cam-roll').value = String(cam.roll_deg ?? 0);
+
+  el('cam-preset').value = cam.preset || '';
+  const [w, h] = cam.resolution || [640, 480];
+  el('cam-w').value = String(w);
+  el('cam-h').value = String(h);
+  el('cam-dmin').value = String(cam.depth_range_m?.[0] ?? 0.10);
+  el('cam-dmax').value = String(cam.depth_range_m?.[1] ?? 5.0);
+  el('cam-depth').checked = Boolean(cam.depth);
+
+  const [fx, fy] = cam.focal_px || [520, 520];
+  const [cx, cy] = cam.principal_px || [w / 2, h / 2];
+  el('cam-fx').value = Number(fx).toFixed(1);
+  el('cam-fy').value = Number(fy).toFixed(1);
+  el('cam-cx').value = Number(cx).toFixed(1);
+  el('cam-cy').value = Number(cy).toFixed(1);
+
+  const mode = el('cam-fov-mode').value;
+  if (mode === 'fovx_deg') el('cam-fov-val').value = Number(cam.fovx_deg).toFixed(1);
+  else if (mode === 'fovd_deg') el('cam-fov-val').value = Number(cam.fovd_deg).toFixed(1);
+  else el('cam-fov-val').value = Number(cam.fovy_deg).toFixed(1);
+  updateCameraOpticsVisibility();
+  el('cam-optics-badge').textContent = `${cam.fovx_deg}x${cam.fovy_deg} (D ${cam.fovd_deg}) deg`;
+}
+
+function updateCameraOpticsVisibility() {
+  const hasPreset = Boolean(el('cam-preset').value);
+  const mode = el('cam-fov-mode').value;
+  el('wrap-cam-fov').hidden = hasPreset || mode === 'pinhole';
+  el('wrap-cam-pinhole').hidden = hasPreset || mode !== 'pinhole';
+  el('cam-fov-mode').disabled = hasPreset;
+}
+
+function buildCameraSpecFromInputs() {
+  const pos = [parseFloat(el('cam-px').value), parseFloat(el('cam-py').value), parseFloat(el('cam-pz').value)];
+  const aim = [parseFloat(el('cam-ax').value), parseFloat(el('cam-ay').value), parseFloat(el('cam-az').value)];
+  const w = Math.max(64, Math.round(parseFloat(el('cam-w').value) || 640));
+  const h = Math.max(64, Math.round(parseFloat(el('cam-h').value) || 480));
+  const dmin = Math.max(0.01, parseFloat(el('cam-dmin').value) || 0.10);
+  const dmax = Math.max(dmin + 0.1, parseFloat(el('cam-dmax').value) || 5.0);
+  const spec = {
+    enabled: true,
+    role: el('cam-role').value,
+    parent_frame: el('cam-parent').value || 'world',
+    pos_m: pos,
+    look_at_m: aim,
+    roll_deg: parseFloat(el('cam-roll').value) || 0,
+    resolution: [w, h],
+    depth: el('cam-depth').checked,
+    depth_range_m: [dmin, dmax],
+  };
+  const preset = el('cam-preset').value;
+  if (preset) {
+    spec.preset = preset;
+  } else {
+    const mode = el('cam-fov-mode').value;
+    if (mode === 'pinhole') {
+      spec.focal_px = [parseFloat(el('cam-fx').value) || 520, parseFloat(el('cam-fy').value) || 520];
+      spec.principal_px = [parseFloat(el('cam-cx').value) || w / 2, parseFloat(el('cam-cy').value) || h / 2];
+    } else {
+      spec[mode] = Math.min(175, Math.max(5, parseFloat(el('cam-fov-val').value) || 58));
+    }
+  }
+  return spec;
+}
+
+function scheduleCameraCommit() {
+  clearTimeout(state.camEditTimer);
+  state.camEditTimer = setTimeout(() => commitCameraEdit(), 80);
+}
+
+async function commitCameraEdit() {
+  if (!state.selectedCamera || !state.bootstrap?.capabilities?.has_cameras || state.busy) return;
+  const name = state.selectedCamera;
+  try {
+    const spec = buildCameraSpecFromInputs();
+    const res = await apiJson('/api/cameras/set', { name, spec });
+    state.camerasData = res.cameras;
+    state.bootstrap.description = res.description;
+    refreshCameraSelectors(res.description);
+    if (res.frame_b64) applyFrameBytes(res.frame_b64);
+    rebuildCameraFrustums();
+    const cam = getSelectedCamMeta();
+    if (cam) el('cam-optics-badge').textContent = `${cam.fovx_deg}x${cam.fovy_deg} (D ${cam.fovd_deg}) deg`;
+    if (el('sel-obs-cam').value === name && !el('obs-img').hidden) {
+      await captureSelectedCamera(false);
+    }
+    await refreshVisibilityHud();
+    setStatus(`Updated camera ${name}`);
+  } catch (err) {
+    setStatus(`Camera edit: ${err.message}`);
+  }
+}
+
+function renderVisibilityHud(reports) {
+  const hud = el('vis-hud');
+  if (!reports || reports.length === 0) {
+    hud.hidden = true;
+    return;
+  }
+  hud.hidden = false;
+  hud.innerHTML = '';
+  for (const r of reports) {
+    if (r.role === 'spectator') continue;
+    const span = document.createElement('span');
+    let cls = 'pill ok';
+    let text = `${r.camera}: VISIBLE`;
+    if (r.visible) {
+      text = `${r.camera}: CLEAR (${Math.round(r.pixel_uv[0])},${Math.round(r.pixel_uv[1])}) ${Number(r.depth_m).toFixed(2)}m`;
+    } else if (r.occluded) {
+      cls = 'pill err';
+      text = `${r.camera}: ${r.reason}`;
+    } else {
+      cls = 'pill warn';
+      text = `${r.camera}: ${r.reason}`;
+    }
+    span.className = cls;
+    span.textContent = text;
+    hud.appendChild(span);
+  }
+}
+
+async function refreshVisibilityHud(pointWorld = null, usePreview = false) {
+  if (!state.bootstrap?.capabilities?.has_cameras || state.busy) return;
+  let pt = pointWorld || state.lastClickWorld;
+  if (!pt && state.activePoseTarget && state.targetMarkers[state.activePoseTarget]) {
+    const p = state.targetMarkers[state.activePoseTarget].position;
+    pt = [p.x, p.y, p.z];
+  }
+  if (!pt) return;
+  try {
+    const res = await apiJson('/api/cameras/visibility', { point_world_m: pt, use_preview: usePreview });
+    renderVisibilityHud(res.reports || []);
+  } catch {
+    // Non-fatal HUD update
+  }
+}
+
+function renderObsImage() {
+  if (!state.obsMeta) return;
+  const img = el('obs-img');
+  const modGroup = el('obs-modality-group');
+  modGroup.hidden = !state.obsMeta.has_depth;
+  if (state.obsModality === 'depth' && state.obsMeta.depth_b64) {
+    img.src = `data:image/png;base64,${state.obsMeta.depth_b64}`;
+  } else {
+    state.obsModality = 'rgb';
+    img.src = `data:${state.obsMeta.media_type};base64,${state.obsMeta.rgb_b64}`;
+  }
+  el('btn-obs-rgb').classList.toggle('active', state.obsModality === 'rgb');
+  el('btn-obs-depth').classList.toggle('active', state.obsModality === 'depth');
+  img.hidden = false;
+  el('obs-placeholder').hidden = true;
+}
+
+async function captureSelectedCamera(recordStep = false) {
+  const cam = el('sel-obs-cam').value;
+  if (!cam) return;
+  const res = await apiJson('/api/observe', { camera: cam, record_step: recordStep });
+  state.obsMeta = res;
+  renderObsImage();
+  if (res.node) {
+    state.nodes.push(res.node);
+    state.activeNodeId = res.node.node_id;
+    renderDAG();
+  }
+  setStatus(`Captured ${cam} (${res.width}x${res.height}${res.has_depth ? ' RGB-D' : ''})`);
 }
 
 function getToolPoseFromSamples(samples, binding) {
@@ -739,6 +1208,7 @@ function schedulePreview(kind) {
       }
       const res = await apiJson('/api/preview', payload);
       if (res.frame_b64) applyFrameBytes(res.frame_b64);
+      if (res.visibility) renderVisibilityHud(res.visibility);
       const badge = el('ik-badge');
       if (res.preview.reachable) {
         badge.className = 'pill ok';
@@ -935,6 +1405,123 @@ el('sel-view-cam').addEventListener('change', (ev) => {
   }
 });
 
+el('chk-frustums').addEventListener('change', (ev) => {
+  state.showFrustums = ev.target.checked;
+  updateCameraFrustumTransforms();
+});
+el('btn-agent-pov').addEventListener('click', async () => {
+  state.agentPov = !state.agentPov;
+  document.querySelector('.center-pane').classList.toggle('agent-pov', state.agentPov);
+  el('btn-agent-pov').classList.toggle('active', state.agentPov);
+  if (state.agentPov && el('obs-img').hidden) {
+    try { await captureSelectedCamera(false); } catch { /* ignore */ }
+  }
+});
+
+el('btn-mode-robot').addEventListener('click', () => setGizmoMode('robot'));
+el('btn-mode-cam-pos').addEventListener('click', () => setGizmoMode('cam-pos'));
+el('btn-mode-cam-aim').addEventListener('click', () => setGizmoMode('cam-aim'));
+
+for (const id of ['cam-role', 'cam-parent', 'cam-preset', 'cam-fov-mode', 'cam-depth']) {
+  el(id).addEventListener('change', () => {
+    if (id === 'cam-preset' && el('cam-preset').value) {
+      const p = (state.camerasData?.presets || []).find((x) => x.name === el('cam-preset').value);
+      if (p) {
+        el('cam-depth').checked = Boolean(p.default_depth);
+        el('cam-dmin').value = String(p.depth_range_m[0]);
+        el('cam-dmax').value = String(p.depth_range_m[1]);
+      }
+    }
+    updateCameraOpticsVisibility();
+    scheduleCameraCommit();
+  });
+}
+for (const id of ['cam-px', 'cam-py', 'cam-pz', 'cam-ax', 'cam-ay', 'cam-az', 'cam-roll', 'cam-fov-val', 'cam-fx', 'cam-fy', 'cam-cx', 'cam-cy', 'cam-w', 'cam-h', 'cam-dmin', 'cam-dmax']) {
+  el(id).addEventListener('input', () => scheduleCameraCommit());
+}
+
+el('btn-cam-add').addEventListener('click', async () => {
+  if (!state.bootstrap?.capabilities?.has_cameras || state.busy) return;
+  const existing = new Set((state.camerasData?.cameras || []).map((c) => c.name));
+  let idx = 1;
+  while (existing.has(`cam_${idx}`)) idx += 1;
+  const name = window.prompt('New camera name (no spaces):', `cam_${idx}`);
+  if (!name || !name.trim()) return;
+  const clean = name.trim().replace(/\s+/g, '_');
+  try {
+    const res = await apiJson('/api/cameras/set', {
+      name: clean,
+      spec: {
+        enabled: true,
+        role: 'robot',
+        parent_frame: 'world',
+        pos_m: [0.65, -0.45, 0.55],
+        look_at_m: [0.25, 0.0, 0.10],
+        resolution: [640, 480],
+        fovy_deg: 58.0,
+      },
+    });
+    state.camerasData = res.cameras;
+    state.bootstrap.description = res.description;
+    state.selectedCamera = clean;
+    refreshCameraSelectors(res.description);
+    if (res.frame_b64) applyFrameBytes(res.frame_b64);
+    syncCameraEditorPanel();
+    rebuildCameraFrustums();
+    el('sel-obs-cam').value = clean;
+    setGizmoMode('cam-pos');
+    await captureSelectedCamera(false);
+    setStatus(`Added camera ${clean}`);
+  } catch (err) {
+    setStatus(`Add camera failed: ${err.message}`);
+  }
+});
+
+el('btn-cam-remove').addEventListener('click', async () => {
+  if (!state.selectedCamera || !state.bootstrap?.capabilities?.has_cameras || state.busy) return;
+  const name = state.selectedCamera;
+  try {
+    const res = await apiJson('/api/cameras/remove', { name });
+    state.camerasData = res.cameras;
+    state.bootstrap.description = res.description;
+    const remaining = res.cameras.cameras || [];
+    state.selectedCamera = remaining.length > 0 ? remaining[0].name : null;
+    refreshCameraSelectors(res.description);
+    if (res.frame_b64) applyFrameBytes(res.frame_b64);
+    syncCameraEditorPanel();
+    rebuildCameraFrustums();
+    if (!state.selectedCamera && state.gizmoMode !== 'robot') setGizmoMode('robot');
+    setStatus(`Removed camera ${name}`);
+  } catch (err) {
+    setStatus(`Remove camera failed: ${err.message}`);
+  }
+});
+
+el('btn-export-cameras').addEventListener('click', async () => {
+  try {
+    const res = await apiJson('/api/cameras/export', { replace: el('chk-cam-replace').checked });
+    const box = el('cam-export-code');
+    box.textContent = res.toml_text;
+    box.hidden = false;
+    setStatus(`Saved ${res.camera_count} cameras to ${res.path}`);
+  } catch (err) {
+    setStatus(`Export cameras failed: ${err.message}`);
+  }
+});
+
+el('btn-copy-cameras').addEventListener('click', async () => {
+  const box = el('cam-export-code');
+  if (box.hidden || !box.textContent) {
+    el('btn-export-cameras').click();
+    return;
+  }
+  await navigator.clipboard.writeText(box.textContent);
+  setStatus('Copied cameras.toml to clipboard');
+});
+
+el('btn-obs-rgb').addEventListener('click', () => { state.obsModality = 'rgb'; renderObsImage(); });
+el('btn-obs-depth').addEventListener('click', () => { state.obsModality = 'depth'; renderObsImage(); });
+
 el('chk-colliders').addEventListener('change', (ev) => {
   for (const m of state.colliderMeshes) m.visible = ev.target.checked;
 });
@@ -1048,21 +1635,8 @@ el('btn-reset').addEventListener('click', async () => {
 });
 
 el('btn-observe').addEventListener('click', async () => {
-  const cam = el('sel-obs-cam').value;
-  if (!cam) return;
   try {
-    const res = await apiJson('/api/observe', { camera: cam, record_step: el('chk-record-obs').checked });
-    state.obsMeta = res;
-    const img = el('obs-img');
-    img.src = `data:${res.media_type};base64,${res.rgb_b64}`;
-    img.hidden = false;
-    el('obs-placeholder').hidden = true;
-    if (res.node) {
-      state.nodes.push(res.node);
-      state.activeNodeId = res.node.node_id;
-      renderDAG();
-    }
-    setStatus(`Captured ${cam} (${res.width}x${res.height})`);
+    await captureSelectedCamera(el('chk-record-obs').checked);
   } catch (err) {
     setStatus(`Observe failed: ${err.message}`);
   }
@@ -1092,6 +1666,7 @@ el('obs-img').addEventListener('click', async (ev) => {
     el('btn-snap-click').disabled = !state.activePoseTarget;
     const geomInfo = res.hit_geom ? ` (${res.hit_geom})` : '';
     el('click-readout').textContent = `[${res.world_xyz.join(', ')}] via ${res.method}${geomInfo}`;
+    refreshVisibilityHud(res.world_xyz, false);
   } catch (err) {
     setStatus(`Unproject failed: ${err.message}`);
   }
@@ -1162,15 +1737,22 @@ async function boot() {
     state.bootstrap = bootData;
     state.nodes = bootData.nodes;
     state.activeNodeId = bootData.active_node_id;
+    state.camerasData = bootData.cameras || null;
+    if (state.camerasData?.cameras?.length > 0) {
+      state.selectedCamera = state.camerasData.cameras[0].name;
+    }
 
     if (bootData.capabilities.has_3d_scene) {
       await load3DScene();
     }
     setupDynamicControls(bootData.description, bootData.capabilities);
+    syncCameraEditorPanel();
+    rebuildCameraFrustums();
     if (bootData.frame_b64) applyFrameBytes(bootData.frame_b64);
     syncFromObservation(bootData.observation, true);
     renderDAG();
     if (state.nodes[0]) renderTaskHud(state.nodes[0]);
+    refreshVisibilityHud();
     setStatus(`Connected: ${bootData.session.session_id}`);
   } catch (err) {
     setStatus(`Boot error: ${err.message}`);

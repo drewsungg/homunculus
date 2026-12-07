@@ -32,6 +32,7 @@ from .models import (
     BaseVelocityGoal,
     BaseVelocityLimits,
     BaseVelocityTarget,
+    FrameTransform,
     GripperWidthGoal,
     GripperWidthLimits,
     HandPostureGoal,
@@ -140,7 +141,7 @@ def _resolve_pose(action: ToolPoseGoal, limits: ToolPoseLimits) -> ToolPoseGoal:
             f"a unit quaternion is required (within {QUATERNION_NORM_TOLERANCE})",
             parameter="orientation_xyzw",
         )
-    if action.position_m is not None:
+    if action.position_m is not None and action.frame_id == "world":
         for axis, value, low, high in zip(
             "xyz", action.position_m, limits.workspace_min_m, limits.workspace_max_m, strict=True
         ):
@@ -164,16 +165,47 @@ def _resolve_pose(action: ToolPoseGoal, limits: ToolPoseLimits) -> ToolPoseGoal:
 
 
 def _activate_pose(action: ToolPoseGoal, limits: ToolPoseLimits, reading: Reading) -> ToolPoseGoal:
-    if action.delta_pose is None:
+    if action.delta_pose is None and action.frame_id == "world":
         return action
-    from .kinematics import quat_mul
+    from .kinematics import compose_tf, quat_inv, quat_mul, resolve_transform, rotate_vec
 
-    tool, delta = reading.values["tool"], action.delta_pose
-    return _resolve_pose(action.model_copy(update={
-        "position_m": [p + d for p, d in zip(tool["position_m"], delta.position_m, strict=True)],
-        "orientation_xyzw": quat_mul(delta.orientation_xyzw, tool["orientation_xyzw"]),
-        "delta_pose": None,
-    }), limits)
+    tool = reading.values["tool"]
+    if action.frame_id == "world":
+        delta = action.delta_pose
+        assert delta is not None
+        pos_w = [p + d for p, d in zip(tool["position_m"], delta.position_m, strict=True)]
+        ori_w = quat_mul(delta.orientation_xyzw, tool["orientation_xyzw"])
+    else:
+        frame_tf, cal = resolve_transform(reading.transforms, action.frame_id, "world")
+        if cal == "uncalibrated":
+            raise RobotError(
+                "uncalibrated_sensor",
+                f"transform from {action.frame_id!r} to 'world' is uncalibrated",
+            )
+        if action.delta_pose is None:
+            assert action.position_m is not None and action.orientation_xyzw is not None
+            pos_w, ori_w = compose_tf(
+                frame_tf.position_m, frame_tf.orientation_xyzw, action.position_m, action.orientation_xyzw
+            )
+        else:
+            delta = action.delta_pose
+            q_f = frame_tf.orientation_xyzw
+            world_dp = rotate_vec(q_f, delta.position_m)
+            world_dq = quat_mul(quat_mul(q_f, delta.orientation_xyzw), quat_inv(q_f))
+            pos_w = [p + d for p, d in zip(tool["position_m"], world_dp, strict=True)]
+            ori_w = quat_mul(world_dq, tool["orientation_xyzw"])
+
+    return _resolve_pose(
+        action.model_copy(
+            update={
+                "frame_id": "world",
+                "position_m": pos_w,
+                "orientation_xyzw": ori_w,
+                "delta_pose": None,
+            }
+        ),
+        limits,
+    )
 
 
 def resolve_stream(spec: StreamSpec, binding: ProfileBinding) -> BaseVelocityLimits:
@@ -1050,6 +1082,7 @@ class Reading:
     dt_s: float = 0.0  # since the previous reading
     still_for_s: float = 0.0  # how long the backend has measured the resource at rest under the fallback
     reference: JointReference | None = None  # controller reference for smooth mid-motion handoff
+    transforms: Sequence[FrameTransform] = ()  # live frame tree for non-world tool poses/deltas
 
 
 @dataclass(frozen=True)

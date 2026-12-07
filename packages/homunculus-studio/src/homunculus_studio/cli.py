@@ -33,6 +33,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="built-in or absorbed rig name (panda, ur5e, so101, lite6) or path to a rig folder (default: panda)",
     )
     parser.add_argument("--scene", type=Path, metavar="XML", help="task MJCF scene file to compose around RIG")
+    parser.add_argument(
+        "--cameras",
+        type=Path,
+        metavar="TOML",
+        help="portable cameras.toml / .json camera rig to merge/override (or replace) cameras",
+    )
     parser.add_argument("--mount", metavar="SITE", help="mount site name inside --scene (default: robot_mount)")
     parser.add_argument(
         "--mount-pos",
@@ -106,6 +112,7 @@ def run(argv: list[str] | None = None) -> int:
         launch = LocalLaunch(
             rig=args.rig,
             scene=args.scene.expanduser().resolve() if args.scene else None,
+            cameras=args.cameras.expanduser().resolve() if args.cameras else None,
             mount=args.mount,
             mount_pos=args.mount_pos,
             mount_quat=args.mount_quat,

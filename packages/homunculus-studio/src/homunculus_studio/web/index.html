@@ -28,9 +28,11 @@
           <option value="__orbit__">Orbit (Free)</option>
         </select>
       </label>
+      <label class="inline-chk"><input id="chk-frustums" type="checkbox" checked /> Frustums</label>
       <label class="inline-chk"><input id="chk-colliders" type="checkbox" /> Colliders</label>
       <label class="inline-chk"><input id="chk-wireframe" type="checkbox" /> Wireframe</label>
       <label class="inline-chk"><input id="chk-axes" type="checkbox" checked /> Axes</label>
+      <button id="btn-agent-pov" class="btn sm" title="Hide 3D orbit view and inspect strictly from robot cameras">Agent POV</button>
       <button id="btn-reset" class="btn">Reset World</button>
       <button id="btn-stop" class="btn danger" disabled>Stop</button>
     </div>
@@ -136,6 +138,88 @@
         <button id="btn-exec-base" class="btn primary full">Execute Base Move</button>
       </section>
 
+      <section class="card" id="sec-camera-rig" hidden>
+        <div class="card-head">
+          <h2>Cameras &amp; Optics</h2>
+          <div class="btn-group">
+            <button id="btn-cam-add" class="btn sm">+ Add</button>
+            <button id="btn-cam-remove" class="btn sm danger">Del</button>
+          </div>
+        </div>
+        <div id="cam-tabs" class="tab-row"></div>
+        <div class="btn-row">
+          <button id="btn-mode-robot" class="btn sm active" title="Attach 3D gizmo to robot TCP">Gizmo: Robot</button>
+          <button id="btn-mode-cam-pos" class="btn sm" title="Drag selected camera in 3D">Gizmo: Cam</button>
+          <button id="btn-mode-cam-aim" class="btn sm" title="Drag where selected camera aims">Gizmo: Aim</button>
+        </div>
+        <div class="row-2">
+          <label class="field">Role
+            <select id="cam-role">
+              <option value="robot">robot (agent + obs)</option>
+              <option value="spectator">spectator (UI only)</option>
+            </select>
+          </label>
+          <label class="field">Parent Frame
+            <select id="cam-parent"></select>
+          </label>
+        </div>
+        <div class="grid-3">
+          <label class="field">Pos X (m)<input id="cam-px" type="number" step="0.02" /></label>
+          <label class="field">Pos Y (m)<input id="cam-py" type="number" step="0.02" /></label>
+          <label class="field">Pos Z (m)<input id="cam-pz" type="number" step="0.02" /></label>
+        </div>
+        <div class="grid-3">
+          <label class="field">Aim X (m)<input id="cam-ax" type="number" step="0.02" /></label>
+          <label class="field">Aim Y (m)<input id="cam-ay" type="number" step="0.02" /></label>
+          <label class="field">Aim Z (m)<input id="cam-az" type="number" step="0.02" /></label>
+        </div>
+        <div class="row-2">
+          <label class="field">Sensor Preset
+            <select id="cam-preset">
+              <option value="">Custom FOV / Pinhole</option>
+            </select>
+          </label>
+          <label class="field">Roll (deg)
+            <input id="cam-roll" type="number" step="1" value="0" />
+          </label>
+        </div>
+        <div class="row-2">
+          <label class="field">Optics Mode
+            <select id="cam-fov-mode">
+              <option value="fovy_deg">Vertical FOV (deg)</option>
+              <option value="fovx_deg">Horizontal FOV (deg)</option>
+              <option value="fovd_deg">Diagonal FOV (deg)</option>
+              <option value="pinhole">Calibrated fx/fy/cx/cy</option>
+            </select>
+          </label>
+          <label class="field" id="wrap-cam-fov">FOV (deg)
+            <input id="cam-fov-val" type="number" min="10" max="160" step="1" value="58" />
+          </label>
+        </div>
+        <div class="grid-4" id="wrap-cam-pinhole" hidden>
+          <label class="field">fx<input id="cam-fx" type="number" step="1" /></label>
+          <label class="field">fy<input id="cam-fy" type="number" step="1" /></label>
+          <label class="field">cx<input id="cam-cx" type="number" step="1" /></label>
+          <label class="field">cy<input id="cam-cy" type="number" step="1" /></label>
+        </div>
+        <div class="grid-4">
+          <label class="field">W (px)<input id="cam-w" type="number" min="64" max="1920" step="16" value="640" /></label>
+          <label class="field">H (px)<input id="cam-h" type="number" min="64" max="1440" step="16" value="480" /></label>
+          <label class="field">Min D (m)<input id="cam-dmin" type="number" min="0.02" step="0.02" value="0.10" /></label>
+          <label class="field">Max D (m)<input id="cam-dmax" type="number" min="0.2" step="0.2" value="5.0" /></label>
+        </div>
+        <div class="row-inline">
+          <label class="inline-chk"><input id="cam-depth" type="checkbox" /> RGB-D Depth</label>
+          <span id="cam-optics-badge" class="pill muted">-</span>
+        </div>
+        <div class="row-inline">
+          <label class="inline-chk"><input id="chk-cam-replace" type="checkbox" /> replace=true</label>
+          <button id="btn-export-cameras" class="btn sm primary">Save cameras.toml</button>
+          <button id="btn-copy-cameras" class="btn sm">Copy</button>
+        </div>
+        <pre id="cam-export-code" class="code-box small" hidden></pre>
+      </section>
+
       <section class="card" id="sec-cli-preview">
         <div class="card-head">
           <h2>Next homunculus CLI Command</h2>
@@ -165,6 +249,10 @@
         <div class="cam-controls">
           <strong>Robot Camera &amp; Click-to-Unproject</strong>
           <select id="sel-obs-cam"></select>
+          <div class="btn-group" id="obs-modality-group" hidden>
+            <button id="btn-obs-rgb" class="btn sm active">RGB</button>
+            <button id="btn-obs-depth" class="btn sm">Depth</button>
+          </div>
           <label class="inline-field">Plane Z (m)
             <input id="inp-plane-z" type="number" step="0.01" value="0.0" style="width:68px" />
           </label>
@@ -176,6 +264,7 @@
           <button id="btn-snap-click" class="btn sm" disabled>Snap Gizmo</button>
           <span id="click-readout" class="muted mono">Click image to unproject 3D point</span>
         </div>
+        <div id="vis-hud" class="vis-hud" hidden></div>
         <div class="cam-image-wrap">
           <img id="obs-img" alt="Robot camera frame" hidden />
           <div id="obs-placeholder" class="muted">Click Capture to inspect camera RGB and click-to-unproject into 3D space.</div>

@@ -115,9 +115,22 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 255px;
+  max-height: 295px;
 }
 .cam-strip[hidden] { display: none; }
+.center-pane.agent-pov .viewport-wrap { display: none; }
+.center-pane.agent-pov .cam-strip { flex: 1 1 auto; max-height: none; border-top: none; }
+.center-pane.agent-pov .cam-image-wrap { flex: 1 1 auto; max-height: none; }
+.center-pane.agent-pov #obs-img { max-height: calc(100vh - 155px); }
+
+.vis-hud {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.vis-hud[hidden] { display: none; }
 
 .cam-controls {
   display: flex;

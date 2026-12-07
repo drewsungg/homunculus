@@ -47,6 +47,7 @@ class StudioCapabilities(Model):
     has_grader: bool = False
     has_anchors: bool = False
     has_perturbations: bool = False
+    has_cameras: bool = False
     clock_mode: Literal["stepped", "realtime"] = "realtime"
 
 

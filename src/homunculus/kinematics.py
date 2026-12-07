@@ -322,6 +322,7 @@ class ModelKinematics:
         joint_names: Sequence[str],
         tool_frame: str | None = None,
         camera_names: Sequence[str] = (),
+        camera_ids: Mapping[str, int] | None = None,
         calibration: CalibrationStatus = "sim_exact",
         camera_overrides: Mapping[str, CameraCalibration] | None = None,
     ) -> None:
@@ -351,32 +352,49 @@ class ModelKinematics:
             except ValueError as error:
                 raise StartupError(str(error)) from None
 
-        # Robot bodies to publish in the live transform tree: every body owning a robot joint,
-        # every ancestor up to world, plus the tool body and any camera parent body.
-        body_ids: set[int] = set()
+        self._base_body_ids: set[int] = set()
         for jid in self._joint_ids.values():
-            body_ids.add(int(mj_model.jnt_bodyid[jid]))
+            self._base_body_ids.add(int(mj_model.jnt_bodyid[jid]))
         if self._tool is not None:
-            body_ids.add(int(mj_model.site_bodyid[self._tool.id]) if self._tool.is_site else self._tool.id)
-        self._cameras: list[_CameraMount] = []
-        for cname in camera_names:
-            cid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_CAMERA, cname)
-            if cid >= 0:
-                parent_bid = int(mj_model.cam_bodyid[cid])
-                self._cameras.append(_CameraMount(cname, int(cid), parent_bid))
-                body_ids.add(parent_bid)
+            self._base_body_ids.add(
+                int(mj_model.site_bodyid[self._tool.id]) if self._tool.is_site else self._tool.id
+            )
         for ov in self._camera_overrides.values():
             bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, ov.parent_frame)
             if bid >= 0:
-                body_ids.add(int(bid))
+                self._base_body_ids.add(int(bid))
 
-        chain: set[int] = set()
-        for bid in body_ids:
-            cur = bid
-            while cur > 0:
-                chain.add(cur)
-                cur = int(mj_model.body_parentid[cur])
-        self._body_chain = sorted(chain)
+        resolved_ids: dict[str, int] = {}
+        if camera_ids is not None:
+            resolved_ids = {name: int(cid) for name, cid in camera_ids.items() if int(cid) >= 0}
+        else:
+            for cname in camera_names:
+                cid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_CAMERA, cname)
+                if cid >= 0:
+                    resolved_ids[cname] = int(cid)
+        self._cameras: list[_CameraMount] = []
+        self._body_chain: list[int] = []
+        self.set_cameras(resolved_ids)
+
+    def set_cameras(self, camera_ids: Mapping[str, int]) -> None:
+        """Update tracked `(camera_name -> cam_id)` mounts and recompute the published parent body chain."""
+        with self._lock:
+            mj_model = self._model
+            body_ids = set(self._base_body_ids)
+            mounts: list[_CameraMount] = []
+            for cname, cid in camera_ids.items():
+                if 0 <= int(cid) < mj_model.ncam:
+                    parent_bid = int(mj_model.cam_bodyid[int(cid)])
+                    mounts.append(_CameraMount(cname, int(cid), parent_bid))
+                    body_ids.add(parent_bid)
+            chain: set[int] = set()
+            for bid in body_ids:
+                cur = bid
+                while cur > 0:
+                    chain.add(cur)
+                    cur = int(mj_model.body_parentid[cur])
+            self._cameras = mounts
+            self._body_chain = sorted(chain)
 
     def _lookup_target(self, frame: str) -> _ModelTarget:
         import mujoco

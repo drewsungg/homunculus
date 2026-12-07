@@ -1304,12 +1304,12 @@ class Runtime:
             if goal.contract.resources[0] != rid:
                 return None
             predicted = PROFILES[goal.contract.action.profile].expected_end(
-                goal.contract.action, goal.contract.limits, Reading(values, t)
+                goal.contract.action, goal.contract.limits, Reading(values, t, transforms=self._feedback.transforms)
             )
             if predicted is None:
                 return None
             values = predicted
-        return Reading(values, t)
+        return Reading(values, t, transforms=self._feedback.transforms)
 
     def _check_start(
         self,
@@ -1334,6 +1334,7 @@ class Runtime:
                 self._feedback.samples[contract.resources[0]].values,
                 self._feedback.execution_time_s,
                 reference=reference,
+                transforms=self._feedback.transforms,
             )
         profile = PROFILES[contract.action.profile]
         action = profile.activate(contract.action, contract.limits, reading) if reading is not None else contract.action
@@ -1546,6 +1547,7 @@ class Runtime:
             self._feedback.samples[contract.resources[0]].values,
             self._feedback.execution_time_s,
             reference=reference,
+            transforms=self._feedback.transforms,
         )
         return PROFILES[contract.action.profile].judge(contract.action, contract.limits, reading)
 

@@ -48,6 +48,7 @@ class PreviewRequest(BaseModel):
     position_m: list[float] | None = Field(default=None, min_length=3, max_length=3)
     orientation_xyzw: list[float] | None = Field(default=None, min_length=4, max_length=4)
     joint_positions: dict[str, float] | None = None
+    check_point_m: list[float] | None = Field(default=None, min_length=3, max_length=3)
 
 
 class ExecuteRequest(BaseModel):
@@ -89,6 +90,25 @@ class ForkRequest(BaseModel):
 class ExportRequest(BaseModel):
     target: Literal["oracle", "dataset"] = "oracle"
     leaf_node_id: str | None = None
+
+
+class CameraSetRequest(BaseModel):
+    name: str = Field(min_length=1)
+    spec: dict[str, Any]
+
+
+class CameraRemoveRequest(BaseModel):
+    name: str = Field(min_length=1)
+
+
+class VisibilityRequest(BaseModel):
+    point_world_m: list[float] = Field(min_length=3, max_length=3)
+    use_preview: bool = False
+
+
+class CameraExportRequest(BaseModel):
+    replace: bool = False
+    path: str | None = None
 
 
 def create_app(session: StudioSession) -> FastAPI:
@@ -175,6 +195,7 @@ def create_app(session: StudioSession) -> FastAPI:
             position_m=req.position_m,
             orientation_xyzw=req.orientation_xyzw,
             joint_positions=req.joint_positions,
+            check_point_m=req.check_point_m,
         )
 
     @app.post("/api/stop")
@@ -289,6 +310,33 @@ def create_app(session: StudioSession) -> FastAPI:
     async def post_export(req: ExportRequest) -> dict[str, Any]:
         async with exclusive():
             return await asyncio.to_thread(session.export, req.target, req.leaf_node_id)
+
+    @app.get("/api/cameras")
+    async def get_cameras() -> dict[str, Any]:
+        return await asyncio.to_thread(session.cameras_state)
+
+    @app.post("/api/cameras/set")
+    async def post_camera_set(req: CameraSetRequest) -> dict[str, Any]:
+        async with exclusive():
+            return await asyncio.to_thread(session.set_camera, req.name, req.spec)
+
+    @app.post("/api/cameras/remove")
+    async def post_camera_remove(req: CameraRemoveRequest) -> dict[str, Any]:
+        async with exclusive():
+            return await asyncio.to_thread(session.remove_camera, req.name)
+
+    @app.post("/api/cameras/visibility")
+    async def post_camera_visibility(req: VisibilityRequest) -> dict[str, Any]:
+        if busy.locked():
+            raise HTTPException(status_code=409, detail="Studio is busy executing an action")
+        reports = await asyncio.to_thread(session.check_visibility, req.point_world_m, use_preview=req.use_preview)
+        return {"reports": reports}
+
+    @app.post("/api/cameras/export")
+    async def post_camera_export(req: CameraExportRequest) -> dict[str, Any]:
+        async with exclusive():
+            out = Path(req.path) if req.path else None
+            return await asyncio.to_thread(session.export_cameras, replace=req.replace, out_path=out)
 
     app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
     return app
