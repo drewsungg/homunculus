@@ -72,15 +72,20 @@ def test_catalog_aliases_and_unabsorbed_hints(tmp_path: Path, monkeypatch: pytes
 
     so101 = absorb_mod.find_catalog_entry("so-101")
     lite6 = absorb_mod.find_catalog_entry("ufactory-lite6")
+    studio = absorb_mod.find_catalog_entry("oracle-studio")
     assert so101 is not None and so101.name == "so101" and so101.package == "homunculus-so101"
     assert lite6 is not None and lite6.name == "lite6" and lite6.package == "homunculus-lite6"
+    assert studio is not None and studio.name == "studio" and studio.package == "homunculus-studio"
     assert absorb_mod.hint_for_backend("lite6_real") == "run: homunculus absorb lite6"
     assert absorb_mod.hint_for_rig("so101") == "run: homunculus absorb so101"
+    assert absorb_mod.hint_for_command("studio") == "run: homunculus absorb studio"
 
     with pytest.raises(StartupError, match="not absorbed yet — run: homunculus absorb lite6"):
         load_backends("lite6_real", {})
     with pytest.raises(StartupError, match="not absorbed yet — run: homunculus absorb so101"):
         rigs.find("so101")
+    with pytest.raises(StartupError, match="not installed yet — run: homunculus absorb studio"):
+        absorb_mod.load_command("studio")
 
 
 def test_absorb_and_shed_local_plugin_end_to_end(

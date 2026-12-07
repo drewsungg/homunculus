@@ -1296,6 +1296,8 @@ def absorb_cmd(args: argparse.Namespace) -> int:
         f"  backends: {', '.join(result.backends) or 'none'}",
         f"  rigs:     {', '.join(result.rigs) or 'none'}",
     ]
+    if result.commands:
+        lines.append(f"  commands: {', '.join(result.commands)}")
     for rig_name, steps in result.sim_checks.items():
         lines.append(f"  sim check ({rig_name}):")
         lines.extend(
@@ -1305,6 +1307,8 @@ def absorb_cmd(args: argparse.Namespace) -> int:
         lines.append(f"ready: homunculus service start --backend {result.backends[0]}")
     if result.rigs:
         lines.append(f"sim:   homunculus demo start {result.rigs[0]}")
+    if result.commands:
+        lines.append(f"ready: homunculus {result.commands[0]}")
     _emit(args, dataclasses.asdict(result), "\n".join(lines))
     all_passed = all(step["passed"] for steps in result.sim_checks.values() for step in steps)
     return OK if all_passed else FAILED
@@ -1315,6 +1319,11 @@ def shed_cmd(args: argparse.Namespace) -> int:
     text = f"shed {result.name} ({result.package}) from {result.overlay}"
     _emit(args, dataclasses.asdict(result), text)
     return OK
+
+
+def studio_cmd(args: argparse.Namespace) -> int:
+    runner = absorb_mod.load_command("studio")
+    return runner(args.studio_args)
 
 
 def install(args: argparse.Namespace) -> int:
@@ -1896,6 +1905,14 @@ def _parser() -> argparse.ArgumentParser:
     leaf.add_argument("--source", metavar="SPEC", help="override package source (path, wheel, or git+ URL)")
     leaf = command(commands, "shed", shed_cmd, "Remove an absorbed embodiment plugin from the local overlay.")
     leaf.add_argument("body", metavar="BODY", help="embodiment name or distribution name to remove")
+    leaf = commands.add_parser(
+        "studio",
+        add_help=False,
+        description="Launch the interactive 3D Oracle Studio (install with `homunculus absorb studio`).",
+    )
+    summaries["studio"] = "Launch the interactive 3D Oracle Studio (install with `homunculus absorb studio`)."
+    leaf.set_defaults(run=studio_cmd)
+    leaf.add_argument("studio_args", nargs=argparse.REMAINDER, metavar="ARGS")
     leaf = command(commands, "install", install, "Download a rig's robot and check that the rig works here.")
     leaf.epilog = (
         "The check loads the rig, then asks it to hold its start pose, to move each arm joint to a goal and "
@@ -2225,6 +2242,7 @@ def _parser() -> argparse.ArgumentParser:
             "service",
             "absorb",
             "shed",
+            "studio",
             "rigs",
             "install",
             "check",
@@ -2280,7 +2298,10 @@ def main(argv: list[str] | None = None) -> int:
         # A character the terminal's encoding cannot show is written escaped, as on standard error, not raised.
         out.reconfigure(errors="backslashreplace")
     _Parser.json_errors = "--json" in arguments
-    args = _parser().parse_args(arguments)
+    if arguments and arguments[0] == "studio":
+        args = argparse.Namespace(run=studio_cmd, studio_args=arguments[1:], json=False)
+    else:
+        args = _parser().parse_args(arguments)
 
     def fail(code: str, message: str, status: int, hint: str | None = None, details: Any = None) -> int:
         if args.json:

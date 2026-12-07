@@ -2,8 +2,12 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
-build/
-dist/
+/build/
+/dist/
+packages/*/build/
+packages/*/dist/
+!**/web/vendor/**/build/
+MUJOCO_LOG.TXT
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
