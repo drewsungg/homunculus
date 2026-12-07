@@ -13,7 +13,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .models import Event, ImageHandle, Observation, ResourceStatus, RobotError, Sample, ServiceLimits
+from .models import (
+    Event,
+    FrameTransform,
+    ImageHandle,
+    Observation,
+    ResourceStatus,
+    RobotError,
+    Sample,
+    ServiceLimits,
+    Tick,
+    TickBatch,
+)
 
 
 @dataclass(frozen=True)
@@ -40,6 +51,8 @@ class History:
         self._image_count = 0
         self._events: deque[Event] = deque(maxlen=limits.event_retention)
         self._event_count = 0
+        self._ticks: deque[Tick] = deque(maxlen=limits.tick_retention)
+        self._tick_count = 0
 
     def issue(
         self,
@@ -51,6 +64,7 @@ class History:
         samples: Mapping[str, Sample],
         resources: Sequence[ResourceStatus],
         images: Sequence[ImageHandle] = (),
+        transforms: Sequence[FrameTransform] = (),
     ) -> Observation:
         """Record a new immutable observation. Old samples keep their own capture times."""
         self._observation_count += 1
@@ -63,6 +77,7 @@ class History:
             samples=dict(samples),
             resources=list(resources),
             images=list(images),
+            transforms=list(transforms),
         )
         self._observations[observation.observation_id] = Issued(observation, now, measured_at, state_sequence)
         while len(self._observations) > self._limits.observation_retention:
@@ -122,6 +137,40 @@ class History:
         newer = [event for event in self._events if event.sequence > after]
         oldest = self._events[0].sequence if self._events else self._event_count + 1
         return newer, earlier_boot or after + 1 < oldest
+
+    def record_tick(
+        self,
+        *,
+        context_id: str,
+        execution_time_s: float,
+        now: float,
+        samples: Mapping[str, Sample],
+        holding: Mapping[str, Mapping[str, float]],
+        transforms: Sequence[FrameTransform] = (),
+    ) -> Tick:
+        """Retain one control-loop snapshot in the bounded in-memory ring."""
+        self._tick_count += 1
+        tick = Tick(
+            sequence=self._tick_count,
+            context_id=context_id,
+            execution_time_s=execution_time_s,
+            host_time_ns=str(round(now * 1e9)),
+            samples=dict(samples),
+            holding={rid: dict(target) for rid, target in holding.items()},
+            transforms=list(transforms),
+        )
+        self._ticks.append(tick)
+        return tick
+
+    def ticks(self, after: int = 0, limit: int = 2000) -> TickBatch:
+        """Retained ticks numbered above `after`, up to `limit`, with explicit gap reporting."""
+        earlier_boot = after > self._tick_count
+        if earlier_boot:
+            after = 0
+        oldest = self._ticks[0].sequence if self._ticks else self._tick_count + 1
+        gap = earlier_boot or (limit > 0 and after + 1 < oldest)
+        newer = [tick for tick in self._ticks if tick.sequence > after][:limit] if limit > 0 else []
+        return TickBatch(ticks=newer, gap=gap, latest_sequence=self._tick_count)
 
     @staticmethod
     def _was_issued(identifier: str, prefix: str, count: int) -> bool:

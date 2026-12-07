@@ -61,6 +61,7 @@ from ..models import (
     GripperWidthLimits,
     HandPostureGoal,
     HandPostureLimits,
+    OperationSpec,
     Pose,
     ProfileBinding,
     RobotError,
@@ -255,7 +256,7 @@ def robots(
                 "give url and name to attach to a running simulator, or task_dir, python and state_dir to start one"
             )
         task = TaskBackend(name, url.rstrip("/"), epoch=url.rstrip("/"), **options)
-        return {f"task-{task.name}": task}
+        return {f"task:{task.name}": task}
     if not (task_dir and python and state_dir) or name:
         raise StartupError(
             "give task_dir, python and state_dir to start the simulator, or url and name to attach to one"
@@ -270,7 +271,7 @@ def robots(
         simulator=_start_simulator(task_path, python_path, state_path),
         **options,
     )
-    return {f"task-{task.name}": task}
+    return {f"task:{task.name}": task}
 
 
 @contextmanager
@@ -650,7 +651,14 @@ class TaskBackend(Backend):
             ],
             # The task could move several in one step; this adapter does not, so no combination is offered.
             concurrent=[],
-            management=["recover"] if finished else ["episode.finish", "recover"],
+            management=(
+                [OperationSpec(name="recover", scope="live")]
+                if finished
+                else [
+                    OperationSpec(name="episode.finish", scope="context_reset"),
+                    OperationSpec(name="recover", scope="live"),
+                ]
+            ),
             period_s=0.05,
         )
 

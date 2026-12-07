@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import math
 import secrets
 import tempfile
@@ -54,6 +55,7 @@ from PIL import Image
 
 from .. import rigs
 from ..journal import Journal
+from ..kinematics import ModelKinematics
 from ..models import (
     TERMINAL_GOAL_STATES,
     BackendInfo,
@@ -66,15 +68,17 @@ from ..models import (
     JointLimit,
     JointTrajectoryGoal,
     JointTrajectoryLimits,
+    OperationSpec,
     Pose,
     ProfileBinding,
     RobotError,
     Sample,
     SensorInfo,
     SessionOpen,
+    ToolPoseLimits,
     TrajectoryPoint,
 )
-from ..profiles import ActivityStatus, JointPathJudge, JointReference, WidthJudge
+from ..profiles import ActivityStatus, JointPathJudge, JointReference, PoseJudge, WidthJudge
 from ..runtime import (
     Backend,
     BackendFacts,
@@ -102,17 +106,77 @@ MENAGERIE_DOCUMENTS = ("README.md", "LICENSE", "CHANGELOG.md")
 OPTICAL = np.diag([1.0, -1.0, -1.0])
 
 
-def robots(rig: str = "panda", robot_id: str | None = None, smooth: bool | str = False) -> dict[str, Backend]:
+def robots(
+    rig: str = "panda", robot_id: str | None = None, smooth: bool | str | None = None
+) -> dict[str, Backend]:
     """The robot `--backend mujoco` serves.
 
-    Options: `rig`, the name of a rig that ships with homunculus or the path of a rig folder (default: the Panda
-    at a table); `robot_id` (default: the rig folder's name); `smooth` ('true' to also bind joints.smooth/1).
+    Options: `rig`, the name of a demo or absorbed rig or the path of a rig folder (default: the Panda
+    at a table); `robot_id` (default: the rig folder's name); `smooth` ('true'/'false' to override rig.toml).
     """
-    if isinstance(smooth, str) and smooth.strip().lower() not in ("true", "1", "yes", "false", "0", "no"):
+    enable_smooth: bool | None
+    if smooth is None:
+        enable_smooth = None
+    elif isinstance(smooth, bool):
+        enable_smooth = smooth
+    elif smooth.strip().lower() in ("true", "1", "yes", "false", "0", "no"):
+        enable_smooth = smooth.strip().lower() in ("true", "1", "yes")
+    else:
         raise StartupError(f"backend option smooth={smooth!r} must be 'true' or 'false'")
-    enable_smooth = smooth if isinstance(smooth, bool) else smooth.strip().lower() in ("true", "1", "yes")
     folder = rigs.find(rig)
-    return {robot_id or folder.name: MujocoBackend(SystemClock(), folder, smooth=enable_smooth)}
+    default_id = folder.name if ("/" in rig or rig.startswith(".")) else rig.lower()
+    return {robot_id or default_id: MujocoBackend(SystemClock(), folder, smooth=enable_smooth)}
+
+
+def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> None:
+    """Apply the rig's camera, contact geometry and servo settings before MuJoCo compiles it."""
+    for transform in rig.body_transform:
+        body = spec.body(transform.body)
+        if body is None or body.name == "world":
+            raise StartupError(f"no movable or mounted body named {transform.body!r} to calibrate in {rig.model}")
+        body.pos = transform.pos
+        body.quat = transform.quat
+    for mount in rig.mount:
+        body = spec.body(mount.body)
+        if body is None:
+            raise StartupError(
+                f"rig.toml mounts the camera {mount.camera!r} on the body {mount.body!r}, "
+                f"which the model {rig.model} does not have"
+            )
+        body.add_camera(name=mount.camera, pos=mount.pos, quat=mount.quat, fovy=mount.fovy)
+    if rig.arm_gravity_feedforward:
+        arm_bodies = {spec.joint(name).parent.name for name in rig.arm}
+        for body in spec.bodies:
+            if body.name != "world" and (body.name in arm_bodies or body.parent.gravcomp):
+                body.gravcomp = 1.0
+        for actuator in spec.actuators:
+            if actuator.target in rig.arm:
+                joint = spec.joint(actuator.target)
+                joint.actgravcomp = True
+                joint.actfrcrange = actuator.forcerange
+    for geom_name, filename in rig.collision_hulls.items():
+        geom = spec.geom(geom_name)
+        if geom is None or geom.type != mujoco.mjtGeom.mjGEOM_MESH or geom.group != 3 or geom.mass != 0:
+            raise StartupError(f"collision_hulls requires an existing massless collision mesh geom: {geom_name!r}")
+        path = folder / filename
+        try:
+            hulls = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(hulls, list) or not hulls:
+                raise ValueError("expected a non-empty list of hulls")
+            for i, points in enumerate(hulls):
+                vertices = np.asarray(points, dtype=float)
+                if vertices.ndim != 2 or vertices.shape[1] != 3 or not 4 <= len(vertices) <= 64:
+                    raise ValueError(f"hull {i} needs 4 to 64 XYZ vertices")
+                if not np.isfinite(vertices).all():
+                    raise ValueError(f"hull {i} has non-finite coordinates")
+                name = f"{geom_name}_{i}"
+                spec.add_mesh(name=name, uservert=vertices.ravel())
+                geom.parent.add_geom(
+                    default=geom.classname, name=name, meshname=name, type=geom.type, pos=geom.pos, quat=geom.quat,
+                )
+        except (OSError, TypeError, ValueError) as error:
+            raise StartupError(f"cannot read collision hulls in {path}: {error}") from error
+        spec.delete(geom)
 
 
 def _compile(folder: Path, rig: rigs.Rig) -> tuple[mujoco.MjModel, dict[str, str]]:
@@ -162,15 +226,7 @@ def _compile(folder: Path, rig: rigs.Rig) -> tuple[mujoco.MjModel, dict[str, str
         revisions = {"model_sha256": digest.hexdigest()[:12], **source}
         try:
             spec = mujoco.MjSpec.from_file(str(side_by_side / rig.model))
-            for mount in rig.mount:
-                # MJCF cannot add a child to a body that an included file defines, so a rig states such a camera.
-                body = spec.body(mount.body)
-                if body is None:
-                    raise StartupError(
-                        f"rig.toml mounts the camera {mount.camera!r} on the body {mount.body!r}, "
-                        f"which the model {rig.model} does not have"
-                    )
-                body.add_camera(name=mount.camera, pos=mount.pos, quat=mount.quat, fovy=mount.fovy)
+            configure_rig(spec, folder, rig)
             return spec.compile(), revisions
         except ValueError as error:
             raise StartupError(f"cannot load the model {rig.model} of the rig {folder}: {error}") from None
@@ -181,7 +237,7 @@ class _Motion:
     activity_id: str
     started: float
     columns: list[int]  # which of the group's joints the action commands
-    judge: JointPathJudge | WidthJudge  # holds the goal's action and limits
+    judge: JointPathJudge | WidthJudge | PoseJudge  # holds the goal's action and limits
 
 
 @dataclass
@@ -208,10 +264,10 @@ class _Group:
 class MujocoBackend(Backend):
     reports_goal_samples = True
 
-    def __init__(self, clock: Clock, folder: Path, *, smooth: bool = False):
+    def __init__(self, clock: Clock, folder: Path, *, smooth: bool | None = None):
         """`folder` is a rig: rig.toml and the model it names."""
-        self._smooth = smooth
         rig = rigs.load(folder)
+        self._smooth = rig.smooth if smooth is None else smooth
         arm, gripper, cameras = rig.arm, rig.gripper, rig.cameras
         self._model, revisions = _compile(folder, rig)
         name = self._model.names.split(b"\0", 1)[0].decode()  # <mujoco model="...">
@@ -295,6 +351,38 @@ class MujocoBackend(Backend):
                 complete_on=["width_reached"],
             )
             self._groups["gripper"] = self._group("gripper", fingers, 0.005, self._gripper_limits.settle_time_s)
+        self._tool_joints = list(rig.tool_joints) if rig.tool_joints else list(arm)
+        unknown_tool = [name for name in self._tool_joints if name not in arm]
+        if unknown_tool:
+            raise StartupError(f"rig.toml tool_joints names {unknown_tool}, which are not in arm")
+        all_joints = [*arm, *gripper]
+        self._kinematics = ModelKinematics(
+            self._model,
+            joint_names=all_joints,
+            tool_frame=rig.tool_site,
+            camera_names=[name for name, kind in self._cameras.items() if kind == "camera"],
+            calibration="sim_exact",
+        )
+        self._tool_limits: ToolPoseLimits | None = None
+        if rig.tool_site is not None:
+            self._tool_limits = ToolPoseLimits(
+                profile="tool.pose.linear/1",
+                control_point=rig.tool_site,
+                frames=["world"],
+                workspace_min_m=[-1.5, -1.5, -0.5],
+                workspace_max_m=[1.5, 1.5, 2.0],
+                min_speed_m_s=0.01,
+                max_speed_m_s=0.5,
+                default_speed_m_s=0.15,
+                max_rotation_rate_rad_s=1.0,
+                path_tolerance_m=0.08,
+                position_tolerance_m=0.015,
+                max_position_tolerance_m=0.05,
+                orientation_tolerance_rad=0.12,
+                max_orientation_tolerance_rad=0.5,
+                settle_time_s=0.2,
+                max_settle_wait_s=2.0,
+            )
         self._reset()
 
     def _joint(self, name: str, kinds: Sequence[mujoco.mjtJoint]) -> int:
@@ -413,6 +501,23 @@ class MujocoBackend(Backend):
                     replaceable=True,
                 )
             )
+        if self._tool_limits is not None:
+            bindings.append(
+                ProfileBinding(
+                    profile="tool.pose.linear/1",
+                    target="arm",
+                    role="arm",
+                    resources=["arm"],
+                    modes=["goal"],
+                    controller="mujoco_arm_ik",
+                    assistance=(
+                        "damped least-squares Jacobian IK along a straight tool segment through force-limited "
+                        "actuators; no collision avoidance"
+                    ),
+                    stop_deadline_wall_s=1.0,
+                    limits=self._tool_limits,
+                )
+            )
         if self._gripper_limits is not None:
             bindings.append(
                 ProfileBinding(
@@ -480,7 +585,10 @@ class MujocoBackend(Backend):
             resources=[group.spec for group in self._groups.values()],
             bindings=bindings,
             concurrent=[list(self._groups)] if len(self._groups) > 1 else [],
-            management=["recover", "world.reset"],
+            management=[
+                OperationSpec(name="recover", scope="live"),
+                OperationSpec(name="world.reset", scope="context_reset"),
+            ],
             period_s=PERIOD_S,
         )
 
@@ -488,6 +596,8 @@ class MujocoBackend(Backend):
         group = self._groups[contract.resources[0]]
         if isinstance(contract.judge, JointPathJudge):
             columns = [group.spec.joints.index(name) for name in contract.judge.joints]
+        elif isinstance(contract.judge, PoseJudge):
+            columns = [group.spec.joints.index(name) for name in self._tool_joints]
         else:
             columns = list(range(len(group.spec.joints)))
         group.motion = _Motion(activity_id, self._data.time, columns, contract.judge)
@@ -589,7 +699,15 @@ class MujocoBackend(Backend):
                 mujoco.mj_step(model, data)
                 self._behind -= step
 
-        feedback = Feedback(execution_time_s=data.time, samples={}, lag_s=self._lag)
+        all_qpos = {
+            name: q
+            for group in self._groups.values()
+            for name, q in zip(group.spec.joints, data.qpos[group.qpos].tolist(), strict=True)
+        }
+        kin = self._kinematics.snapshot(all_qpos)
+        tool_snapshot = kin.tool_pose if self._tool_limits is not None else None
+
+        feedback = Feedback(execution_time_s=data.time, samples={}, transforms=kin.transforms, lag_s=self._lag)
         for rid, group in self._groups.items():
             names = group.spec.joints
             positions, velocities = data.qpos[group.qpos], data.qvel[group.dof]
@@ -598,6 +716,12 @@ class MujocoBackend(Backend):
                 "velocities": dict(zip(names, velocities.tolist(), strict=True)),
                 "actuator_forces": dict(zip(names, data.qfrc_actuator[group.dof].tolist(), strict=True)),
             }
+            if rid == "arm" and tool_snapshot is not None:
+                values["tool"] = {
+                    "frame_id": "world",
+                    "position_m": tool_snapshot[0],
+                    "orientation_xyzw": tool_snapshot[1],
+                }
             if rid == "gripper":
                 values["width_m"] = float(positions.sum())
             feedback.samples[rid] = Sample(
@@ -644,6 +768,36 @@ class MujocoBackend(Backend):
                 status = judge.update(elapsed, positions[columns].tolist(), velocities[columns].tolist(), step)
                 if status.phase != "failed":
                     rates[columns] = wanted
+            elif isinstance(judge, PoseJudge):
+                elapsed = data.time - motion.started
+                ref_pos, ref_quat = judge.reference(elapsed)
+                seed = {
+                    name: q
+                    for g in self._groups.values()
+                    for name, q in zip(g.spec.joints, g.reference.tolist(), strict=True)
+                }
+                solved = self._kinematics.ik_step(
+                    seed,
+                    ref_pos,
+                    ref_quat,
+                    joint_names=self._tool_joints,
+                    damping=0.03,
+                    max_iters=3,
+                    rot_weight=0.35,
+                    step_limit=0.04,
+                )
+                prev_ref = group.reference[motion.columns].copy()
+                next_ref = np.array([solved[name] for name in self._tool_joints], dtype=float)
+                group.reference[motion.columns] = next_ref
+                cur_q = {
+                    name: q
+                    for g in self._groups.values()
+                    for name, q in zip(g.spec.joints, data.qpos[g.qpos].tolist(), strict=True)
+                }
+                cur_pos, cur_quat = self._kinematics.tool_pose(cur_q)
+                status = judge.update(elapsed, cur_pos, cur_quat, step)
+                if status.phase != "failed" and step > 0:
+                    rates[motion.columns] = (next_ref - prev_ref) / step
             else:
                 # gripper.width/1: walk every finger's reference toward an equal share of the gap.
                 fingers = len(group.reference)

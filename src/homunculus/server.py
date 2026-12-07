@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import hmac
 import importlib
+import importlib.metadata
 import inspect
 import json
 import logging
@@ -33,6 +34,7 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
+from . import absorb as absorb_mod
 from .journal import DemoStart, Journal, JournalInUse, lock_directory
 from .models import (
     ERROR_STATUS,
@@ -54,6 +56,7 @@ from .models import (
     StreamOpen,
     StreamUpdate,
     StreamUpdateResult,
+    TickBatch,
     ValidateRequest,
     Validation,
     VideoLink,
@@ -63,12 +66,14 @@ from .runtime import Backend, Frame, Principal, Runtime, StartupError
 
 log = logging.getLogger(__name__)
 
-# `--backend NAME` for the backends that ship with homunculus. Any other backend is named by its import path.
+# `--backend NAME` for the backends that ship with homunculus. External packages register additional names
+# under the `homunculus.backends` entry-point group, or any backend can be named directly as `MODULE:FUNCTION`.
 BUILT_IN = {
     "fake": "homunculus.backends.fake:robots",
     "mujoco": "homunculus.backends.mujoco:robots",
     "task": "homunculus.backends.task:robots",
 }
+BACKEND_ENTRY_POINTS = "homunculus.backends"
 
 
 class Service:
@@ -345,6 +350,14 @@ def create_app(service: Service) -> FastAPI:
     def observation(runtime: Robot, observation_id: str) -> Observation:
         return runtime.observation(observation_id)
 
+    @robot.get("/ticks")
+    def ticks(
+        runtime: Robot,
+        after: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=0, le=10_000)] = 2000,
+    ) -> TickBatch:
+        return runtime.ticks(after=after, limit=limit)
+
     @robot.get("/images/{handle}")
     def image(runtime: Robot, handle: str) -> Response:
         media_type, data = runtime.image(handle)
@@ -382,8 +395,10 @@ def create_app(service: Service) -> FastAPI:
         return runtime.submit_goal(principal, request)
 
     @robot.get("/goals/{goal_id}")
-    def goal(runtime: Robot, goal_id: str) -> Goal:
-        return runtime.goal(goal_id)
+    def goal(
+        runtime: Robot, goal_id: str, after_state: str | None = None, wait_s: Annotated[float, Query(ge=0)] = 0.0
+    ) -> Goal:
+        return runtime.goal(goal_id, after_state=after_state, wait_s=wait_s)
 
     @robot.post("/goals/{goal_id}/cancel", status_code=202)
     async def cancel_goal(runtime: Robot, principal: Caller, goal_id: str, authority: Authority | None = None) -> Goal:
@@ -421,8 +436,10 @@ def create_app(service: Service) -> FastAPI:
         return runtime.manage(principal, request)
 
     @robot.get("/operations/{operation_id}")
-    def operation(runtime: Robot, operation_id: str) -> Operation:
-        return runtime.operation(operation_id)
+    def operation(
+        runtime: Robot, operation_id: str, after_state: str | None = None, wait_s: Annotated[float, Query(ge=0)] = 0.0
+    ) -> Operation:
+        return runtime.operation(operation_id, after_state=after_state, wait_s=wait_s)
 
     @robot.get("/events")
     async def events(
@@ -497,16 +514,24 @@ def _invalid_request(errors: list[dict[str, Any]]) -> RobotError:
 
 
 def load_backends(backend: str, options: dict[str, str]) -> dict[str, Backend]:
-    """The robots a service offers: robot IDs mapped to backends, from a built-in name or `MODULE:FUNCTION`.
+    """The robots a service offers: robot IDs mapped to backends, from a built-in name, an installed
+    `homunculus.backends` entry point, or `MODULE:FUNCTION`.
 
     The function is called with the --backend-arg options as keyword arguments, all strings, and returns the
     mapping. Its module loads only now, so a backend's dependencies are needed only when it is chosen.
     """
-    path = BUILT_IN.get(backend, backend)
+    absorb_mod.activate_plugins()
+    available = dict(BUILT_IN)
+    for ep in importlib.metadata.entry_points(group=BACKEND_ENTRY_POINTS):
+        available.setdefault(ep.name, ep.value)
+    path = available.get(backend, backend)
     module_name, _, function = path.partition(":")
     if not module_name or not function:
+        hint = absorb_mod.hint_for_backend(backend)
+        if hint:
+            raise StartupError(f"backend {backend!r} is not absorbed yet — {hint}")
         raise StartupError(
-            f"--backend {backend!r} is neither {', '.join(BUILT_IN)} nor MODULE:FUNCTION, such as my_robot:robots"
+            f"--backend {backend!r} is neither {', '.join(available)} nor MODULE:FUNCTION, such as my_robot:robots"
         )
     try:
         module = importlib.import_module(module_name)

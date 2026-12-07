@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -33,7 +34,11 @@ import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from . import __version__, journal, rigs
+from . import absorb as absorb_mod
+from .check import check_robot
 from .client import STOP_WITHOUT_SESSION, ClientError, RequestInterrupted, RobotClient, TargetStore, WaitTimeout
+from .grasp import GripperGraspGoal
+from .kinematics import compose_tf, project, quat_mul, resolve_transform, rotate_vec, unproject
 from .models import (
     PROTOCOL,
     TERMINAL_GOAL_STATES,
@@ -45,9 +50,11 @@ from .models import (
     GoalSubmit,
     GripperWidthGoal,
     HandPostureGoal,
+    ImageHandle,
     JointTrajectoryGoal,
     Observation,
     Operation,
+    Pose,
     ProfileBinding,
     RobotDescription,
     RobotError,
@@ -61,6 +68,15 @@ from .models import (
     TrajectoryPoint,
 )
 from .runtime import StartupError
+from .smooth import JointSmoothGoal
+from .trace import (
+    TraceDiff,
+    TraceSummary,
+    diff_traces,
+    record_goal,
+    record_stream,
+    resolve_cameras,
+)
 
 OK, FAILED, USAGE, REFUSED, NO_SERVICE, INTERRUPTED, OUTPUT_CLOSED = 0, 1, 2, 3, 4, 130, 141
 
@@ -197,12 +213,30 @@ def _limit_rows(binding: ProfileBinding) -> list[tuple[str, str]]:
     if limits.profile == "joints.trajectory/1":
         rows = [(j.name, f"{j.min_position:g} to {j.max_position:g} {j.unit}") for j in limits.joints]
         return [*rows, ("trajectory", f"up to {limits.max_points} waypoints and {limits.max_duration_s:g} s")]
+    if limits.profile == "joints.smooth/1":
+        rows = [
+            (
+                j.name,
+                f"{j.min_position:g} to {j.max_position:g} {j.unit} "
+                f"(max {j.max_velocity:g}/s, {j.max_acceleration:g}/s²)",
+            )
+            for j in limits.joints
+        ]
+        return [
+            *rows,
+            ("smooth", f"auto-timed C2 quintic, up to {limits.max_duration_s:g} s, goal tol {limits.goal_tolerance:g}"),
+        ]
     if limits.profile == "hand.posture/1":
         return [("postures", ", ".join(sorted(limits.postures)))]
     if limits.profile == "gripper.width/1":
         return [
             ("width", f"{limits.min_width_m:g} to {limits.max_width_m:g} m"),
             ("completes on", ", ".join(limits.complete_on)),
+        ]
+    if limits.profile == "gripper.grasp/1":
+        return [
+            ("width", f"empty <= {limits.empty_width_m:g} m, max {limits.max_width_m:g} m"),
+            ("settle", f"within {limits.still_tolerance_m:g} m for {limits.settle_time_s:g} s"),
         ]
     if limits.profile == "tool.pose.linear/1":
         low, high = limits.workspace_min_m, limits.workspace_max_m
@@ -307,6 +341,51 @@ def _description_text(d: RobotDescription) -> str:
     return "\n".join(lines)
 
 
+def _trace_summary_text(out_dir: Path, summary: TraceSummary, contact_sheet: Path | None) -> str:
+    rows = [
+        ("trace", str(out_dir)),
+        ("robot", f"{summary.robot_id} ({summary.physics})"),
+        ("ticks", f"{summary.tick_count} over {summary.duration_s:.2f} s" + (" (GAP)" if summary.tick_gap else "")),
+        ("frames", str(summary.frame_count)),
+    ]
+    if contact_sheet is not None:
+        rows.append(("contact sheet", str(contact_sheet)))
+    for rid, joints in summary.joints.items():
+        worst_peak = max(
+            (s.peak_error_vs_ref for s in joints.values() if s.peak_error_vs_ref is not None), default=None
+        )
+        if worst_peak is not None:
+            rows.append((f"{rid} tracking", f"peak error vs ref {worst_peak:.4g}"))
+    return _columns(rows)
+
+
+def _diff_text(diff: TraceDiff) -> str:
+    header = (
+        f"trace diff: {diff.robot_a} ({diff.physics_a}) vs {diff.robot_b} ({diff.physics_b})\n"
+        f"  A: {diff.trace_a}  ({diff.tick_count_a} ticks, {diff.duration_a_s:.2f} s"
+        f"{', GAP' if diff.gap_a else ''})\n"
+        f"  B: {diff.trace_b}  ({diff.tick_count_b} ticks, {diff.duration_b_s:.2f} s"
+        f"{', GAP' if diff.gap_b else ''})\n"
+        f"  overlap: {diff.overlap_s:.2f} s"
+    )
+    rows: list[tuple[str, ...]] = [("RESOURCE", "JOINT", "RMSE", "PEAK", "BIAS", "FINAL")]
+    for rid, joints in diff.joints.items():
+        for jname, item in joints.items():
+            rows.append(
+                (
+                    rid,
+                    jname,
+                    f"{item.rmse:.4f}",
+                    f"{item.peak_delta:.4f}",
+                    f"{item.mean_bias:+.4f}",
+                    f"{item.final_delta:+.4f}",
+                )
+            )
+    if len(rows) == 1:
+        return header + "\n  no common resources or joints to compare"
+    return header + "\n\n" + _columns(rows, indent=2)
+
+
 def _observation_text(observation: Observation, saved: list[Path]) -> str:
     lines = [f"observation {observation.observation_id}  (sequence {observation.sequence}, {observation.context_id})"]
     for rid, sample in observation.samples.items():
@@ -319,16 +398,22 @@ def _observation_text(observation: Observation, saved: list[Path]) -> str:
         if ordered:
             lines.append(_columns([(key, _flat(value)) for key, value in ordered], indent=4))
     for image, path in zip(observation.images, saved, strict=True):
-        pose = image.camera_pose
-        taken = (
-            f"lens {_flat(image.focal_px)} px focal, centre {_flat(image.principal_px)} px; camera at "
-            f"{_flat(pose.position_m)} m, orientation xyzw {_flat(pose.orientation_xyzw)} in {pose.frame_id} "
-            "(optical axes: x right, y down, z forward)"
-        )
+        if image.calibration == "uncalibrated" or image.camera_pose is None:
+            taken = "uncalibrated (no intrinsics or camera pose)"
+        else:
+            pose = image.camera_pose
+            taken = (
+                f"[{image.calibration}] lens {_flat(image.focal_px)} px focal, centre {_flat(image.principal_px)} px; "
+                f"camera at {_flat(pose.position_m)} m, orientation xyzw {_flat(pose.orientation_xyzw)} in "
+                f"{pose.frame_id} (optical axes: x right, y down, z forward)"
+            )
         lines += [
             f"  image {image.sensor} {image.kind} {image.width}x{image.height} {image.media_type}: {path}",
             textwrap.fill(taken, _width(), initial_indent="    ", subsequent_indent="    "),
         ]
+    if observation.transforms:
+        frames = ", ".join(dict.fromkeys(tf.child for tf in observation.transforms))
+        lines.append(f"  transforms ({len(observation.transforms)} edges): {frames}")
     return "\n".join(lines)
 
 
@@ -459,9 +544,16 @@ def _parse(model: Any, document: Any, source: str) -> Any:
         raise UsageError(f"{source} is not a valid request: {problems}") from None
 
 
-def _binding(client: RobotClient, profile: str, on: str | None, mode: str) -> ProfileBinding:
+def _binding(
+    client: RobotClient,
+    profile: str,
+    on: str | None,
+    mode: str,
+    *,
+    description: RobotDescription | None = None,
+) -> ProfileBinding:
     """Find where this robot offers a profile, from its own description, before sending anything."""
-    description = client.describe()
+    description = description or client.describe()
     offered = [b for b in description.profiles if b.profile == profile and mode in b.modes]
     if on is not None:
         offered = [b for b in offered if b.target == on]
@@ -478,6 +570,29 @@ def _binding(client: RobotClient, profile: str, on: str | None, mode: str) -> Pr
     raise UsageError(f"{profile} is offered on several targets ({choices}); choose one with --on")
 
 
+def _abs_path(raw: str) -> Path:
+    return Path(os.path.abspath(Path(raw).expanduser()))
+
+
+def _goal_exit_code(goal: Goal) -> int:
+    return OK if goal.state in ("accepted", "executing", "finishing", "succeeded") else FAILED
+
+
+def _rgb_image(obs: Observation, camera: str) -> ImageHandle:
+    rgb = next((img for img in obs.images if img.sensor == camera and img.kind == "rgb"), None)
+    if rgb is None:
+        raise RobotError("unsupported_sensor", f"camera {camera!r} returned no rgb image")
+    return rgb
+
+
+def _calibrated_frame_tf(obs: Observation, target_frame: str, control_point: str, exec_frame: str) -> Pose:
+    source_frame = control_point if target_frame == "tool" else target_frame
+    tf, cal = resolve_transform(obs.transforms, source_frame, exec_frame)
+    if cal == "uncalibrated":
+        raise RobotError("uncalibrated_sensor", f"frame {target_frame!r} is uncalibrated")
+    return tf
+
+
 def describe(args: argparse.Namespace) -> int:
     with _robot(args) as client:
         description = client.describe()
@@ -486,14 +601,97 @@ def describe(args: argparse.Namespace) -> int:
 
 
 def observe(args: argparse.Namespace) -> int:
+    if args.count is not None and args.count < 1:
+        raise UsageError("--count must be at least 1")
+    if args.follow and args.every <= 0:
+        raise UsageError("--every must be greater than 0")
+    directory = _abs_path(args.save) if args.save else TargetStore().home / "images"
     with _robot(args) as client:
-        observation = client.observe(args.camera, args.after_sequence, args.wait)
-        directory = Path(os.path.abspath(Path(args.save).expanduser())) if args.save else TargetStore().home / "images"
-        saved = client.save_images(observation, directory)
-    document = observation.model_dump(mode="json")
-    for image, path in zip(document["images"], saved, strict=True):
-        image["file"] = str(path)
-    _emit(args, document, _observation_text(observation, saved))
+        cameras = resolve_cameras(client.describe(), args.camera) if "all" in args.camera else list(args.camera)
+        if not args.follow:
+            observation = client.observe(cameras, args.after_sequence, args.wait)
+            saved = client.save_images(observation, directory)
+            document = observation.model_dump(mode="json")
+            for image, path in zip(document["images"], saved, strict=True):
+                image["file"] = str(path)
+            _emit(args, document, _observation_text(observation, saved))
+            return OK
+        seen = 0
+        while args.count is None or seen < args.count:
+            started = time.monotonic()
+            observation = client.observe(cameras)
+            saved = client.save_images(observation, directory)
+            document = observation.model_dump(mode="json")
+            for image, path in zip(document["images"], saved, strict=True):
+                image["file"] = str(path)
+            if args.json:
+                print(json.dumps(document), flush=True)
+            else:
+                print(_observation_text(observation, saved), flush=True)
+            seen += 1
+            if args.count is not None and seen >= args.count:
+                break
+            remaining = args.every - (time.monotonic() - started)
+            if remaining > 0:
+                time.sleep(remaining)
+    return OK
+
+
+@contextmanager
+def _stop_on_signals(*sigs: signal.Signals) -> Iterator[threading.Event]:
+    """Return an Event set by SIGTERM/SIGINT on the main thread, restoring previous handlers on exit."""
+    stop = threading.Event()
+    if threading.current_thread() is not threading.main_thread():
+        yield stop
+        return
+    previous = [(sig, signal.getsignal(sig)) for sig in sigs]
+
+    def _handle(_signum: int, _frame: Any) -> None:
+        stop.set()
+
+    for sig in sigs:
+        signal.signal(sig, _handle)
+    try:
+        yield stop
+    finally:
+        for sig, old in previous:
+            signal.signal(sig, old)
+
+
+def record(args: argparse.Namespace) -> int:
+    if args.every <= 0:
+        raise UsageError("--every must be greater than 0")
+    if args.max_frames is not None and args.max_frames < 1:
+        raise UsageError("--max-frames must be at least 1")
+    if args.duration is not None and args.duration <= 0:
+        raise UsageError("--duration must be greater than 0")
+    out_dir = _abs_path(args.out)
+    with _robot(args) as client, _stop_on_signals(signal.SIGTERM, signal.SIGINT) as stop_event:
+        cameras = resolve_cameras(client.describe(), args.camera) if args.camera else []
+        if args.contact_sheet and not cameras:
+            raise UsageError("--contact-sheet requires at least one --camera")
+        recorded = record_stream(
+            client,
+            out_dir=out_dir,
+            cameras=cameras,
+            every_s=args.every,
+            duration_s=args.duration,
+            max_frames=args.max_frames,
+            contact_sheet=args.contact_sheet,
+            stop_event=stop_event,
+        )
+    document = {
+        "out_dir": str(recorded.out_dir),
+        "summary": recorded.summary.model_dump(mode="json"),
+        "contact_sheet": str(recorded.contact_sheet) if recorded.contact_sheet else None,
+    }
+    _emit(args, document, _trace_summary_text(recorded.out_dir, recorded.summary, recorded.contact_sheet))
+    return OK
+
+
+def diff_cmd(args: argparse.Namespace) -> int:
+    result = diff_traces(_abs_path(args.trace_a), _abs_path(args.trace_b))
+    _emit(args, result, _diff_text(result))
     return OK
 
 
@@ -530,13 +728,21 @@ def session_close(args: argparse.Namespace) -> int:
 
 
 def _submit(args: argparse.Namespace, client: RobotClient, action: Action, **settings: Any) -> int:
-    """Shared tail of every goal command: check only, or submit and optionally wait for the outcome."""
+    """Shared tail of every goal command: check only, or submit and optionally wait/record the outcome."""
     settings.setdefault("max_execution_s", args.max_execution)
     settings.setdefault("max_wall_s", args.max_wall)
     settings.setdefault("after_goal_id", args.after_goal_id)
     settings.setdefault("replace_goal_id", args.replace_goal_id)
     if settings.get("after_goal_id") is not None and settings.get("replace_goal_id") is not None:
         raise UsageError("give at most one of --after / after_goal_id or --replace / replace_goal_id")
+    wants_trace = bool(args.frames is not None or args.save is not None or args.contact_sheet or args.camera)
+    if wants_trace:
+        if args.dry_run:
+            raise UsageError("--frames / --save / --camera / --contact-sheet cannot be combined with --dry-run")
+        if not args.wait:
+            raise UsageError("--frames / --save / --camera / --contact-sheet requires --wait")
+        if args.frames is not None and args.frames < 1:
+            raise UsageError("--frames must be at least 1")
     if args.dry_run:
         # The goal as it would be submitted, deadlines and start conditions included. A session is not needed.
         proposed = {name: settings[name] for name in GoalSpec.model_fields if name in settings}
@@ -544,13 +750,39 @@ def _submit(args: argparse.Namespace, client: RobotClient, action: Action, **set
         text = f"valid: {action.profile} on {action.target!r} would use {', '.join(validation.resources)}"
         _emit(args, validation, text + "\n  nothing was reserved or sent to the robot")
         return OK
+    if wants_trace:
+        requested_cams = list(args.camera) if args.camera else (["all"] if (args.frames or args.contact_sheet) else [])
+        resolved_cams = resolve_cameras(client.describe(), requested_cams) if requested_cams else []
+        if (args.frames or args.contact_sheet) and not resolved_cams:
+            raise UsageError("this robot has no cameras to capture frames from; omit --frames/--contact-sheet")
+        out_dir = _abs_path(args.save) if args.save else TargetStore().home / "traces" / f"trace-{secrets.token_hex(4)}"
+        with _waiting("recorded goal", GOAL_GOES_ON):
+            recorded = record_goal(
+                client,
+                lambda: client.submit_goal(action, request_id=args.request_id, **settings),
+                out_dir=out_dir,
+                cameras=resolved_cams,
+                frames_n=args.frames,
+                timeout_s=args.timeout,
+                contact_sheet=args.contact_sheet,
+            )
+        goal = recorded.goal
+        document = goal.model_dump(mode="json")
+        document["trace"] = {
+            "out_dir": str(recorded.out_dir),
+            "summary": recorded.summary.model_dump(mode="json"),
+            "contact_sheet": str(recorded.contact_sheet) if recorded.contact_sheet else None,
+        }
+        trace_note = "\n" + _trace_summary_text(recorded.out_dir, recorded.summary, recorded.contact_sheet)
+        _emit(args, document, _goal_text(goal) + trace_note)
+        return _goal_exit_code(goal)
     goal = client.submit_goal(action, request_id=args.request_id, **settings)
     if args.wait:
         with _waiting(f"goal {goal.goal_id}", GOAL_GOES_ON):
             goal = client.wait_goal(goal.goal_id, args.timeout)
     hint = "" if goal.state in TERMINAL_GOAL_STATES else "\n  follow it with: homunculus goal inspect --wait"
     _emit(args, goal, _goal_text(goal) + hint)
-    return OK if goal.state in ("accepted", "executing", "finishing", "succeeded") else FAILED
+    return _goal_exit_code(goal)
 
 
 def goal_submit(args: argparse.Namespace) -> int:
@@ -574,22 +806,89 @@ def goal_submit(args: argparse.Namespace) -> int:
         return _submit(args, client, action, **request)
 
 
+def _parse_joint_assignment(assignment: str) -> tuple[str, float, bool]:
+    """Parse JOINT=VALUE, JOINT+=DELTA, or JOINT-=DELTA into (name, value, is_relative)."""
+    for op, sign in (("+=", 1.0), ("-=", -1.0), ("=", 1.0)):
+        if op in assignment:
+            name, _, raw = assignment.partition(op)
+            try:
+                value = float(raw)
+            except ValueError:
+                value = math.nan
+            if name and math.isfinite(value):
+                return name, sign * value, op != "="
+            break
+    raise UsageError(f"expected JOINT=POSITION (or JOINT+=DELTA), got {assignment!r} (for example: joint4=-2.2)")
+
+
 def goal_joints(args: argparse.Namespace) -> int:
-    names, positions = [], []
-    for assignment in args.joint:
-        name, _, value = assignment.partition("=")
-        try:
-            position = float(value)
-        except ValueError:
-            position = math.nan
-        if not name or not math.isfinite(position):
-            raise UsageError(f"expected JOINT=POSITION, got {assignment!r} (for example: joint4=-2.2)")
-        names.append(name)
-        positions.append(position)
+    if args.smooth and args.duration is not None:
+        raise UsageError(
+            "--smooth computes the shortest duration automatically; use --min-duration instead of --duration"
+        )
+    if args.duration is not None and (args.speed_scale is not None or args.min_duration is not None):
+        raise UsageError("--speed-scale and --min-duration apply to smooth moves; omit --duration or pass --smooth")
+    parsed = [_parse_joint_assignment(item) for item in args.joint]
+    if len({name for name, _, _ in parsed}) != len(parsed):
+        raise UsageError("name each joint at most once")
     with _robot(args) as client:
-        binding = _binding(client, "joints.trajectory/1", args.on, "goal")
-        point = TrajectoryPoint(time_s=args.duration, positions=positions, velocities=[0.0] * len(positions))
-        action = JointTrajectoryGoal(profile="joints.trajectory/1", target=binding.target, joints=names, points=[point])
+        description = client.describe()
+        smooth_available = any(
+            b.profile == "joints.smooth/1" and "goal" in b.modes and (args.on is None or b.target == args.on)
+            for b in description.profiles
+        )
+        use_smooth = (
+            args.smooth
+            or args.speed_scale is not None
+            or args.min_duration is not None
+            or (args.duration is None and smooth_available)
+        )
+        profile_name = "joints.smooth/1" if use_smooth else "joints.trajectory/1"
+        binding = _binding(client, profile_name, args.on, "goal", description=description)
+
+        needs_current = args.relative or any(is_rel for _, _, is_rel in parsed)
+        current: Mapping[str, float] = {}
+        if needs_current:
+            obs = client.observe()
+            sample = obs.samples.get(binding.resources[0])
+            if sample is None or not sample.valid:
+                raise RobotError("start_condition_failed", f"no valid measurement for {binding.resources[0]!r}")
+            current = sample.values["positions"]
+
+        names: list[str] = []
+        positions: list[float] = []
+        for name, value, is_rel in parsed:
+            if args.relative or is_rel:
+                if name not in current:
+                    raise UsageError(
+                        f"unknown joint {name!r} for relative move; measured joints: {', '.join(sorted(current))}"
+                    )
+                value = current[name] + value
+            names.append(name)
+            positions.append(value)
+
+        action: Action
+        if use_smooth:
+            action = JointSmoothGoal(
+                profile="joints.smooth/1",
+                target=binding.target,
+                positions=dict(zip(names, positions, strict=True)),
+                speed_scale=1.0 if args.speed_scale is None else args.speed_scale,
+                min_duration_s=args.min_duration,
+                path_tolerance=args.path_tolerance,
+                goal_tolerance=args.goal_tolerance,
+            )
+        else:
+            duration = 2.0 if args.duration is None else args.duration
+            point = TrajectoryPoint(time_s=duration, positions=positions, velocities=[0.0] * len(positions))
+            action = JointTrajectoryGoal(
+                profile="joints.trajectory/1",
+                target=binding.target,
+                joints=names,
+                points=[point],
+                path_tolerance=args.path_tolerance,
+                goal_tolerance=args.goal_tolerance,
+            )
         return _submit(args, client, action)
 
 
@@ -597,6 +896,18 @@ def goal_gripper(args: argparse.Namespace) -> int:
     with _robot(args) as client:
         binding = _binding(client, "gripper.width/1", args.on, "goal")
         action = GripperWidthGoal(profile="gripper.width/1", target=binding.target, width_m=args.width)
+        return _submit(args, client, action)
+
+
+def goal_grasp(args: argparse.Namespace) -> int:
+    with _robot(args) as client:
+        binding = _binding(client, "gripper.grasp/1", args.on, "goal")
+        action = GripperGraspGoal(
+            profile="gripper.grasp/1",
+            target=binding.target,
+            min_width_m=args.min_width,
+            max_width_m=args.max_width,
+        )
         return _submit(args, client, action)
 
 
@@ -608,19 +919,145 @@ def goal_hand(args: argparse.Namespace) -> int:
 
 
 def goal_pose(args: argparse.Namespace) -> int:
+    has_pos = args.position is not None and len(args.position) > 0
+    if has_pos and args.delta is not None:
+        raise UsageError("give either absolute X Y Z or --delta DX DY DZ, not both")
+    if not has_pos and args.delta is None:
+        raise UsageError("give absolute X Y Z (with --orientation) or --delta DX DY DZ")
+    if has_pos and len(args.position) != 3:
+        raise UsageError("position requires three numbers: X Y Z")
+    if has_pos and args.orientation is None:
+        raise UsageError("absolute pose requires --orientation QX QY QZ QW")
     with _robot(args) as client:
         binding = _binding(client, "tool.pose.linear/1", args.on, "goal")
+        exec_frame = binding.limits.frames[0]
+        target_frame = args.frame
+        if args.delta is not None:
+            obs = client.observe()
+            sample = obs.samples.get(binding.resources[0])
+            tool = sample.values.get("tool") if sample and sample.valid else None
+            if not isinstance(tool, Mapping) or "position_m" not in tool or "orientation_xyzw" not in tool:
+                raise RobotError("start_condition_failed", f"no live tool pose available on {binding.resources[0]!r}")
+            cur_pos = list(tool["position_m"])
+            cur_quat = list(tool["orientation_xyzw"])
+            source_frame = binding.limits.control_point if target_frame == "tool" else target_frame
+            if source_frame == exec_frame:
+                delta_exec = list(args.delta)
+                orientation = list(args.orientation) if args.orientation is not None else cur_quat
+            else:
+                tf = _calibrated_frame_tf(obs, target_frame, binding.limits.control_point, exec_frame)
+                delta_exec = rotate_vec(tf.orientation_xyzw, args.delta)
+                orientation = (
+                    quat_mul(tf.orientation_xyzw, args.orientation) if args.orientation is not None else cur_quat
+                )
+            position = [c + d for c, d in zip(cur_pos, delta_exec, strict=True)]
+            frame_id = exec_frame
+        else:
+            position = list(args.position)
+            orientation = list(args.orientation)
+            if target_frame in binding.limits.frames:
+                frame_id = target_frame
+            else:
+                tf = _calibrated_frame_tf(client.observe(), target_frame, binding.limits.control_point, exec_frame)
+                position, orientation = compose_tf(tf.position_m, tf.orientation_xyzw, position, orientation)
+                frame_id = exec_frame
         action = ToolPoseGoal(
             profile="tool.pose.linear/1",
             target=binding.target,
-            frame_id=args.frame,
-            position_m=args.position,
-            orientation_xyzw=args.orientation,
+            frame_id=frame_id,
+            position_m=position,
+            orientation_xyzw=orientation,
             speed_m_s=args.speed,
             position_tolerance_m=args.position_tolerance,
             orientation_tolerance_rad=args.orientation_tolerance,
         )
         return _submit(args, client, action)
+
+
+def ground_pose(args: argparse.Namespace) -> int:
+    with _robot(args) as client:
+        obs = client.observe()
+    pose, calibration = resolve_transform(obs.transforms, args.frame, args.in_frame)
+    document = {
+        "frame": args.frame,
+        "in_frame": args.in_frame,
+        "calibration": calibration,
+        "pose": pose.model_dump(mode="json"),
+    }
+    text = f"{args.frame} in {args.in_frame} ({calibration}):\n" + _columns(
+        [
+            ("position_m", _flat(pose.position_m)),
+            ("orientation_xyzw", _flat(pose.orientation_xyzw)),
+        ]
+    )
+    _emit(args, document, text)
+    return OK
+
+
+def ground_project(args: argparse.Namespace) -> int:
+    with _robot(args) as client:
+        obs = client.observe([args.camera])
+    rgb = _rgb_image(obs, args.camera)
+    u, v, depth_m = project(args.point, rgb, transforms=obs.transforms, frame_id=args.frame)
+    document = {
+        "camera": args.camera,
+        "calibration": rgb.calibration,
+        "pixel_uv": [u, v],
+        "depth_m": depth_m,
+        "in_bounds": 0.0 <= u < rgb.width and 0.0 <= v < rgb.height,
+    }
+    text = f"projected {_flat(args.point)} ({args.frame}) into {args.camera} ({rgb.calibration}):\n" + _columns(
+        [
+            ("pixel_uv", f"[{u:.2f}, {v:.2f}] px (image {rgb.width}x{rgb.height})"),
+            ("depth_m", f"{depth_m:.4f} m"),
+        ]
+    )
+    _emit(args, document, text)
+    return OK
+
+
+def ground_unproject(args: argparse.Namespace) -> int:
+    if (args.depth is None) == (args.plane_z is None):
+        raise UsageError("give exactly one of --depth M or --plane-z M")
+    with _robot(args) as client:
+        obs = client.observe([args.camera])
+    rgb = _rgb_image(obs, args.camera)
+    point_m = unproject(
+        args.pixel,
+        rgb,
+        depth_m=args.depth,
+        plane_z=args.plane_z,
+        transforms=obs.transforms,
+        out_frame=args.in_frame,
+    )
+    out_frame = args.in_frame or rgb.camera_pose.frame_id  # type: ignore[union-attr]
+    document = {
+        "camera": args.camera,
+        "calibration": rgb.calibration,
+        "frame_id": out_frame,
+        "position_m": point_m,
+    }
+    text = (
+        f"unprojected [{args.pixel[0]:g}, {args.pixel[1]:g}] px from {args.camera} "
+        f"({rgb.calibration}) into {out_frame}:\n" + _columns([("position_m", _flat(point_m))])
+    )
+    _emit(args, document, text)
+    return OK
+
+
+def check_cmd(args: argparse.Namespace) -> int:
+    out_dir = _abs_path(args.out) if args.out else None
+    with _robot(args) as client:
+        report = check_robot(client, out_dir=out_dir, hold_s=args.hold, move_s=args.move)
+    text = (
+        f"{report.robot_id} ({report.physics}): "
+        + ("PASSED" if report.passed else "FAILED")
+        + "\n"
+        + _columns([("ok" if s.passed else "FAILED", s.name, s.detail) for s in report.steps])
+        + (f"\ntrace: {report.trace_dir}" if report.trace_dir else "")
+    )
+    _emit(args, report, text)
+    return OK if report.passed else FAILED
 
 
 def goal_base(args: argparse.Namespace) -> int:
@@ -644,7 +1081,7 @@ def goal_inspect(args: argparse.Namespace) -> int:
             with _waiting(f"goal {goal.goal_id}", GOAL_GOES_ON):
                 goal = client.wait_goal(goal.goal_id, args.timeout)
     _emit(args, goal, _goal_text(goal))
-    return OK if goal.state in ("accepted", "executing", "finishing", "succeeded") else FAILED
+    return _goal_exit_code(goal)
 
 
 def goal_cancel(args: argparse.Namespace) -> int:
@@ -808,16 +1245,75 @@ def connect(args: argparse.Namespace) -> int:
 
 
 def list_rigs(args: argparse.Namespace) -> int:
-    shipped = {name: rigs.load(rigs.SHIPPED / name) for name in rigs.names()}
-    rows = [(name, rig.menagerie or "in the rig's folder", rig.description) for name, rig in shipped.items()]
+    found = rigs.catalog()
+    loaded = {name: (rigs.load(folder), source) for name, (folder, source) in sorted(found.items())}
+    rows = [
+        (name, source, rig.menagerie or "in the rig's folder", rig.description)
+        for name, (rig, source) in loaded.items()
+    ]
     text = (
-        _columns([("RIG", "ROBOT", ""), *rows], indent=0)
+        _columns([("RIG", "SOURCE", "ROBOT", ""), *rows], indent=0)
         + "\n\nA robot named in the ROBOT column is downloaded from MuJoCo Menagerie on first use.\n"
+        "absorb an embodiment plugin:       homunculus absorb BODY\n"
         "check one and download its robot:  homunculus install RIG\n"
         "start one:                         homunculus demo start RIG\n"
         "a rig folder of your own is named by its path, such as ./my-arm"
     )
-    _emit(args, {"rigs": [{"name": name, **rig.model_dump()} for name, rig in shipped.items()]}, text)
+    _emit(
+        args,
+        {"rigs": [{"name": name, "source": source, **rig.model_dump()} for name, (rig, source) in loaded.items()]},
+        text,
+    )
+    return OK
+
+
+def absorb_cmd(args: argparse.Namespace) -> int:
+    if not args.body:
+        statuses = absorb_mod.list_bodies()
+        rows = [
+            (
+                s.name,
+                "absorbed" if s.absorbed else "available",
+                ", ".join(s.backends) or "-",
+                ", ".join(s.rigs) or "-",
+                s.description,
+            )
+            for s in statuses
+        ]
+        text = (
+            _columns([("BODY", "STATUS", "BACKENDS", "RIGS", ""), *rows], indent=0)
+            + "\n\nabsorb a body:       homunculus absorb BODY [--sim]\n"
+            "absorb local/git:    homunculus absorb ./my-arm\n"
+            "remove a body:       homunculus shed BODY"
+        )
+        _emit(args, {"bodies": [dataclasses.asdict(s) for s in statuses]}, text)
+        return OK
+    result = absorb_mod.absorb(args.body, sim=args.sim, source=args.source)
+    lines = [
+        f"absorbed {result.name} ({result.package})",
+        f"  source:   {result.source}" + (" (editable)" if result.editable else ""),
+        f"  overlay:  {result.overlay}",
+        f"  backends: {', '.join(result.backends) or 'none'}",
+        f"  rigs:     {', '.join(result.rigs) or 'none'}",
+    ]
+    for rig_name, steps in result.sim_checks.items():
+        lines.append(f"  sim check ({rig_name}):")
+        lines.extend(
+            f"    {'ok' if step['passed'] else 'FAILED'}  {step['name']}  {step['detail']}" for step in steps
+        )
+    if result.backends:
+        lines.append(f"ready: homunculus service start --backend {result.backends[0]}")
+    if result.rigs:
+        lines.append(f"sim:   homunculus demo start {result.rigs[0]}")
+    _emit(args, dataclasses.asdict(result), "\n".join(lines))
+    all_passed = all(step["passed"] for steps in result.sim_checks.values() for step in steps)
+    return OK if all_passed else FAILED
+
+
+def shed_cmd(args: argparse.Namespace) -> int:
+    result = absorb_mod.shed(args.body)
+    text = f"shed {result.name} ({result.package}) from {result.overlay}"
+    _emit(args, dataclasses.asdict(result), text)
     return OK
 
 
@@ -970,11 +1466,11 @@ def _demo_service(home: Path) -> dict[str, Any] | None:
     return record if health.get("boot_id") == record.get("boot_id") else None
 
 
-def _demo(home: Path) -> tuple[dict[str, Any] | None, str | None]:
-    """The demo's service record if it answers; otherwise advice if a live process still holds its files.
+def _demo(home: Path, label: str = "demo") -> tuple[dict[str, Any] | None, str | None]:
+    """The service record if it answers; otherwise advice if a live process still holds its files.
 
     Only the journal's lock can tell that such a process exists. Which process it is cannot be proven from
-    here, so the demo commands neither signal it nor remove files from under it.
+    here, so the daemon commands neither signal it nor remove files from under it.
     """
     record = _demo_service(home)
     if record or not journal.held(home / "journal.sqlite"):
@@ -984,7 +1480,7 @@ def _demo(home: Path) -> tuple[dict[str, Any] | None, str | None]:
         return None, "it has no service record, so it is probably starting or stopping: try again in a moment"
     advice = (
         f"its record names process {pid}: if that is the stuck service (`ps -p {pid}`), end it; "
-        "`homunculus demo stop` then removes its files"
+        f"`homunculus {label} stop` then removes its files"
     )
     return None, advice
 
@@ -999,7 +1495,7 @@ def _end(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
-def _terminate(pid: int, database: Path, patience_s: float = 15.0) -> None:
+def _terminate(pid: int, database: Path, label: str = "demo", patience_s: float = 15.0) -> None:
     """Ask a service another command started to shut down, and wait until it is gone; kill it only if it stays."""
     deadline = time.monotonic() + patience_s
     with suppress(ProcessLookupError):  # raised by the first signal sent after the process is gone
@@ -1013,13 +1509,12 @@ def _terminate(pid: int, database: Path, patience_s: float = 15.0) -> None:
     deadline = time.monotonic() + 2.0
     while journal.held(database):
         if time.monotonic() >= deadline:
-            raise ClientError(f"process {pid} still holds the demo's journal")
+            raise ClientError(f"process {pid} still holds the {label}'s journal")
         time.sleep(0.05)
 
 
-def demo_start(args: argparse.Namespace) -> int:
-    store = TargetStore()
-    home = store.home / "demo"
+def _daemon_start(args: argparse.Namespace, home: Path, label: str) -> int:
+    store_home = TargetStore().home
     boot_id = "boot-" + secrets.token_hex(8)
     claim_file = home / "start.json"
     log_path = home / "server.log"
@@ -1035,33 +1530,36 @@ def demo_start(args: argparse.Namespace) -> int:
         *_serve_options(args),
     ]
     stopped = ClientError(
-        "the demo was stopped while it was starting", hint="start it again with `homunculus demo start`"
+        f"the {label} service was stopped while it was starting", hint=f"start it again with `homunculus {label} start`"
     )
     deadline = time.monotonic() + args.startup_timeout
-    process = None
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    try:
-        with journal.lock_directory(home.parent):
-            record, advice = _demo(home)
-            if record or advice:
-                raise ClientError("the demo service is already starting or running", hint=advice)
-            starting = journal.DemoStart.read(home)
-            if starting is not None:
-                try:
-                    os.kill(starting.pid, 0)
-                except ProcessLookupError:
-                    pass
-                else:
-                    raise ClientError("the demo service is already starting")
-            home.mkdir(parents=True, exist_ok=True)
-            with open(log_path, "ab") as log_file:
-                logged = log_file.tell()
-                process = subprocess.Popen(
-                    command, stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True
-                )
-            claim = journal.DemoStart(boot_id, process.pid)
-            claim_file.write_text(json.dumps(dataclasses.asdict(claim)))
+    with journal.lock_directory(home.parent):
+        record, advice = _demo(home, label)
+        if record or advice:
+            raise ClientError(f"the {label} service is already starting or running", hint=advice)
+        starting = journal.DemoStart.read(home)
+        if starting is not None:
+            try:
+                os.kill(starting.pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise ClientError(f"the {label} service is already starting")
+        home.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "ab") as log_file:
+            logged = log_file.tell()
+            process = subprocess.Popen(
+                command, stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True
+            )
+        claim = journal.DemoStart(boot_id, process.pid)
+        try:
+            claim_file.write_text(json.dumps(dataclasses.asdict(claim)), encoding="utf-8")
+        except BaseException:
+            _end(process)
+            raise
 
+    try:
         while (record := _service_record(home)).get("boot_id") != boot_id:
             if journal.DemoStart.read(home) != claim:
                 raise stopped
@@ -1069,33 +1567,38 @@ def demo_start(args: argparse.Namespace) -> int:
                 problem = "exited during startup" if process.poll() is not None else "did not start in time"
                 output = log_path.read_bytes()[logged:].decode(errors="replace")[-2000:].strip()
                 hint = None if output else "allow more time with --startup-timeout"
-                raise ClientError(f"the demo service {problem}" + (f":\n{output}" if output else ""), hint=hint)
+                raise ClientError(f"the {label} service {problem}" + (f":\n{output}" if output else ""), hint=hint)
             time.sleep(0.05)
         with journal.lock_directory(home.parent):
             if journal.DemoStart.read(home) != claim or process.poll() is not None:
                 raise stopped
-            store = TargetStore(home.parent)
+            store = TargetStore(store_home)
             store.forget_home(home)
             added = store.connect_home(home)
             store.default = added[-1].name
-            store._save_locked()
+            if store_home == home.parent:
+                store._save_locked()
+            else:
+                store.save()
             claim_file.unlink()
     except BaseException:
-        if process is not None:
-            _end(process)
-            with journal.lock_directory(home.parent):
-                if journal.DemoStart.read(home) == journal.DemoStart(boot_id, process.pid):
-                    if journal.held(home / "journal.sqlite"):
-                        claim_file.unlink()
-                    else:
-                        shutil.rmtree(home)
-                        store = TargetStore(home.parent)
-                        store.forget_home(home)
+        _end(process)
+        with journal.lock_directory(home.parent):
+            if journal.DemoStart.read(home) == claim:
+                if journal.held(home / "journal.sqlite"):
+                    claim_file.unlink()
+                else:
+                    shutil.rmtree(home)
+                    store = TargetStore(store_home)
+                    store.forget_home(home)
+                    if store_home == home.parent:
                         store._save_locked()
+                    else:
+                        store.save()
         raise
     names = ", ".join(t.name for t in added)
     text = (
-        f"demo service started ({record['backend']} backend) at {record['url']}, pid {record['pid']}\n"
+        f"{label} service started ({record['backend']} backend) at {record['url']}, pid {record['pid']}\n"
         f"targets: {names}   (default: {store.default}; choose another with --target or `homunculus use`)\n"
         f"files: {home}\n\n"
         "try:\n"
@@ -1103,22 +1606,21 @@ def demo_start(args: argparse.Namespace) -> int:
         "  homunculus session open\n"
         "  homunculus observe\n"
         "stop it and remove its files with:\n"
-        "  homunculus demo stop"
+        f"  homunculus {label} stop"
     )
     _emit(args, {**record, "home": str(home), "targets": [t.name for t in added], "default": store.default}, text)
     return OK
 
 
-def demo_stop(args: argparse.Namespace) -> int:
-    store = TargetStore()
-    home = store.home / "demo"
+def _daemon_stop(args: argparse.Namespace, home: Path, label: str) -> int:
+    store_home = TargetStore().home
     with journal.lock_directory(home.parent):
-        record, advice = _demo(home)
+        record, advice = _demo(home, label)
         if record:
-            _terminate(record["pid"], home / "journal.sqlite")
+            _terminate(record["pid"], home / "journal.sqlite", label)
         elif advice:
             raise ClientError(
-                f"a service holds the demo's files ({home}) but does not answer; nothing was stopped or removed",
+                f"a service holds the {label}'s files ({home}) but does not answer; nothing was stopped or removed",
                 hint=advice,
             )
         try:
@@ -1126,10 +1628,13 @@ def demo_stop(args: argparse.Namespace) -> int:
             existed = True
         except FileNotFoundError:
             existed = False
-        store = TargetStore(home.parent)
+        store = TargetStore(store_home)
         removed = store.forget_home(home)
-        store._save_locked()
-    stopped = f"stopped the demo service (pid {record['pid']})" if record else "no demo service was running"
+        if store_home == home.parent:
+            store._save_locked()
+        else:
+            store.save()
+    stopped = f"stopped the {label} service (pid {record['pid']})" if record else f"no {label} service was running"
     cleaned = (
         f"removed {home} and targets {', '.join(removed) or 'none'}" if existed or removed else "nothing to remove"
     )
@@ -1138,26 +1643,52 @@ def demo_stop(args: argparse.Namespace) -> int:
     return OK
 
 
-def demo_status(args: argparse.Namespace) -> int:
+def _daemon_status(args: argparse.Namespace, home: Path, label: str) -> int:
     store = TargetStore()
-    record, advice = _demo(store.home / "demo")
+    record, advice = _demo(home, label)
     if record is None:
         text = (
-            f"a service holds the demo's files but does not answer\n  {advice}"
+            f"a service holds the {label}'s files but does not answer\n  {advice}"
             if advice
-            else "the demo service is not running; start it with `homunculus demo start`"
+            else f"the {label} service is not running; start it with `homunculus {label} start`"
         )
         _emit(args, {"running": False, "home_in_use": advice is not None}, text)
         return FAILED
-    home = store.home / "demo"
     names = [t.name for t in store.targets.values() if t.home == str(home)]
-    # A start that was killed outright leaves a service without targets.
     saved = ", ".join(names) or (
-        f"none saved; add them with `homunculus connect --home {home}`, or `homunculus demo stop`"
+        f"none saved; add them with `homunculus connect --home {home}`, or `homunculus {label} stop`"
     )
-    service = f"demo service running ({record['backend']} backend) at {record['url']}, pid {record['pid']}"
-    _emit(args, {"running": True, **record, "targets": names}, f"{service}\ntargets: {saved}")
+    service_line = f"{label} service running ({record['backend']} backend) at {record['url']}, pid {record['pid']}"
+    _emit(args, {"running": True, **record, "targets": names}, f"{service_line}\ntargets: {saved}")
     return OK
+
+
+def _service_home(args: argparse.Namespace) -> Path:
+    return _abs_path(args.home) if args.home else TargetStore().home / "service"
+
+
+def demo_start(args: argparse.Namespace) -> int:
+    return _daemon_start(args, TargetStore().home / "demo", "demo")
+
+
+def demo_stop(args: argparse.Namespace) -> int:
+    return _daemon_stop(args, TargetStore().home / "demo", "demo")
+
+
+def demo_status(args: argparse.Namespace) -> int:
+    return _daemon_status(args, TargetStore().home / "demo", "demo")
+
+
+def service_start(args: argparse.Namespace) -> int:
+    return _daemon_start(args, _service_home(args), "service")
+
+
+def service_stop(args: argparse.Namespace) -> int:
+    return _daemon_stop(args, _service_home(args), "service")
+
+
+def service_status(args: argparse.Namespace) -> int:
+    return _daemon_status(args, _service_home(args), "service")
 
 
 def version(args: argparse.Namespace) -> int:
@@ -1274,7 +1805,7 @@ def _parser() -> argparse.ArgumentParser:
         leaf.add_argument(
             "--backend",
             metavar="NAME",
-            help="fake, mujoco, task, or MODULE:FUNCTION for a backend of your own "
+            help="fake, mujoco, task, an installed homunculus.backends entry point, or MODULE:FUNCTION "
             "(default: mujoco with a RIG, otherwise fake)",
         )
         leaf.add_argument(
@@ -1311,6 +1842,26 @@ def _parser() -> argparse.ArgumentParser:
     command(demo, "stop", demo_stop, "Stop the demo service and remove its files and targets.")
     command(demo, "status", demo_status, "Say whether the demo service is running.")
 
+    service = group("service", "Manage a background service for any backend: start, stop, status.")
+    leaf = command(service, "start", service_start, "Start any backend in the background and save its targets.")
+    backend_options(leaf)
+    leaf.add_argument(
+        "--home",
+        metavar="DIR",
+        help="directory for the journal, tokens, and service record (default: $HOMUNCULUS_HOME/service)",
+    )
+    leaf.add_argument(
+        "--startup-timeout",
+        type=_seconds,
+        default=180.0,
+        metavar="S",
+        help="longest wait for the service to start, in seconds (default: 180)",
+    )
+    leaf = command(service, "stop", service_stop, "Stop the background service and remove its files and targets.")
+    leaf.add_argument("--home", metavar="DIR", help="service home directory (default: $HOMUNCULUS_HOME/service)")
+    leaf = command(service, "status", service_status, "Say whether the background service is running.")
+    leaf.add_argument("--home", metavar="DIR", help="service home directory (default: $HOMUNCULUS_HOME/service)")
+
     leaf = command(commands, "serve", serve, "Run a service in the foreground until interrupted.")
     leaf.add_argument("--demo-attempt", help=argparse.SUPPRESS)
     backend_options(leaf)
@@ -1333,7 +1884,18 @@ def _parser() -> argparse.ArgumentParser:
         help="how much the service logs to standard error (default: warning)",
     )
 
-    command(commands, "rigs", list_rigs, "List the robot bodies that ship with homunculus.")
+    command(commands, "rigs", list_rigs, "List built-in demo rigs and absorbed embodiment rigs.")
+    leaf = command(commands, "absorb", absorb_cmd, "List or install embodiment plugins (backends + rigs).")
+    leaf.add_argument(
+        "body",
+        nargs="?",
+        metavar="BODY",
+        help="embodiment name (e.g. so-101, lite6), local plugin path, or git+ URL; omit to list catalog",
+    )
+    leaf.add_argument("--sim", action="store_true", help="also download MuJoCo Menagerie assets and verify the rig")
+    leaf.add_argument("--source", metavar="SPEC", help="override package source (path, wheel, or git+ URL)")
+    leaf = command(commands, "shed", shed_cmd, "Remove an absorbed embodiment plugin from the local overlay.")
+    leaf.add_argument("body", metavar="BODY", help="embodiment name or distribution name to remove")
     leaf = command(commands, "install", install, "Download a rig's robot and check that the rig works here.")
     leaf.epilog = (
         "The check loads the rig, then asks it to hold its start pose, to move each arm joint to a goal and "
@@ -1374,7 +1936,7 @@ def _parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="also record this camera, one of the robot's own that `homunculus describe` lists (repeatable)",
+        help="also record this camera, or 'all' for every robot camera (repeatable)",
     )
     leaf.add_argument(
         "--save",
@@ -1384,6 +1946,54 @@ def _parser() -> argparse.ArgumentParser:
     leaf.add_argument("--after-sequence", type=int, metavar="N", help="wait for measurements newer than observation N")
     leaf.add_argument(
         "--wait", type=_seconds, default=2.0, metavar="S", help="longest wait with --after-sequence (default: 2)"
+    )
+    leaf.add_argument("--follow", action="store_true", help="keep reading observations until interrupted or --count")
+    leaf.add_argument("--every", type=_seconds, default=0.2, metavar="S", help="cadence with --follow (default: 0.2)")
+    leaf.add_argument("--count", type=int, metavar="N", help="stop --follow after N observations")
+
+    leaf = command(commands, "record", record, "Record control-rate telemetry and periodic camera frames (trace-v1).")
+    leaf.add_argument("--out", required=True, metavar="DIR", help="output directory for the trace-v1 bundle")
+    leaf.add_argument(
+        "--camera",
+        type=_identifier,
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="camera to capture, or 'all' for every robot camera (repeatable)",
+    )
+    leaf.add_argument("--every", type=_seconds, default=0.2, metavar="S", help="camera capture interval (default: 0.2)")
+    leaf.add_argument("--duration", type=_seconds, metavar="S", help="stop after this many seconds")
+    leaf.add_argument("--max-frames", type=int, metavar="N", help="stop after capturing N camera frame sets")
+    leaf.add_argument("--contact-sheet", action="store_true", help="render an annotated contact_sheet.jpg strip")
+
+    leaf = command(commands, "diff", diff_cmd, "Compare two trace-v1 bundles (e.g., sim vs. real).")
+    leaf.add_argument("trace_a", metavar="TRACE_A", help="baseline trace-v1 directory")
+    leaf.add_argument("trace_b", metavar="TRACE_B", help="candidate trace-v1 directory")
+
+    ground = group("ground", "Query live kinematic frames and calibrated camera projection: pose, project, unproject.")
+    leaf = command(ground, "pose", ground_pose, "Resolve a frame's live pose in another frame.")
+    leaf.add_argument("frame", type=_identifier, metavar="FRAME", help="frame name from `homunculus describe`")
+    leaf.add_argument(
+        "--in", dest="in_frame", default="world", metavar="PARENT", help="reference frame (default: world)"
+    )
+    leaf = command(ground, "project", ground_project, "Project a 3D point into a calibrated camera's pixels.")
+    leaf.add_argument("point", nargs=3, type=float, metavar=("X", "Y", "Z"), help="3D point in metres")
+    leaf.add_argument("--camera", required=True, type=_identifier, metavar="NAME", help="camera sensor name")
+    leaf.add_argument("--frame", default="world", metavar="FRAME", help="frame of X Y Z (default: world)")
+    leaf = command(
+        ground, "unproject", ground_unproject, "Unproject pixel (u, v) to a 3D point using depth or plane Z."
+    )
+    leaf.add_argument("pixel", nargs=2, type=float, metavar=("U", "V"), help="pixel column U and row V")
+    leaf.add_argument("--camera", required=True, type=_identifier, metavar="NAME", help="camera sensor name")
+    leaf.add_argument("--depth", type=float, metavar="M", help="depth along camera optical z axis in metres")
+    leaf.add_argument("--plane-z", type=float, metavar="M", help="intersect ray with horizontal plane z=M")
+    leaf.add_argument("--in", dest="in_frame", metavar="FRAME", help="output frame (default: camera pose frame)")
+
+    leaf = command(commands, "check", check_cmd, "Qualify any connected robot and optionally write a trace-v1 bundle.")
+    leaf.add_argument("--out", metavar="DIR", help="optional trace-v1 directory for sim-vs-real diffing")
+    leaf.add_argument("--hold", type=_seconds, default=2.0, metavar="S", help="static hold check duration (default: 2)")
+    leaf.add_argument(
+        "--move", type=_seconds, default=1.5, metavar="S", help="per-joint trajectory duration (default: 1.5)"
     )
     leaf = command(commands, "video", video, "Print a link that plays a camera live in a browser.")
     leaf.add_argument(
@@ -1415,7 +2025,7 @@ def _parser() -> argparse.ArgumentParser:
             "--yaw", type=float, metavar="RAD_S", help="turn rate in rad/s, positive to the left (default: 0)"
         )
 
-    goal = group("goal", "Finite movements: joints, gripper, hand, base, submit.")
+    goal = group("goal", "Finite movements: joints, gripper, grasp, hand, pose, base, submit.")
     last_goal = "default: the last goal submitted to this target"
 
     def goal_options(leaf: argparse.ArgumentParser, on: bool = True) -> None:
@@ -1454,16 +2064,47 @@ def _parser() -> argparse.ArgumentParser:
             metavar="GOAL_ID",
             help="replace queued GOAL_ID or smoothly supersede active GOAL_ID mid-motion",
         )
+        leaf.add_argument("--frames", type=int, metavar="N", help="record trace-v1 with N uniformly spaced frames")
+        leaf.add_argument(
+            "--camera",
+            type=_identifier,
+            action="append",
+            default=[],
+            metavar="NAME",
+            help="camera to capture during --wait, or 'all' (repeatable)",
+        )
+        leaf.add_argument("--contact-sheet", action="store_true", help="write contact_sheet.jpg alongside the trace")
+        leaf.add_argument("--save", metavar="DIR", help="output directory for the trace-v1 bundle")
 
     leaf = command(goal, "submit", goal_submit, "Submit a goal from a JSON file: an action, or a full request.")
     leaf.add_argument("--file", required=True, metavar="PATH", help="JSON file, or - for standard input")
     goal_options(leaf, on=False)
-    leaf = command(goal, "joints", goal_joints, "Move named joints to positions (joints.trajectory/1).")
-    leaf.add_argument("joint", nargs="+", metavar="JOINT=POSITION", help="for example joint4=-2.2 (radians or metres)")
-    leaf.add_argument("--duration", type=float, default=2.0, metavar="S", help="time to arrive (default: 2)")
+    leaf = command(
+        goal,
+        "joints",
+        goal_joints,
+        "Move named joints to positions (uses joints.smooth/1 when offered and --duration is omitted).",
+    )
+    leaf.add_argument(
+        "joint",
+        nargs="+",
+        metavar="JOINT=POSITION",
+        help="absolute JOINT=POS or relative JOINT+=DELTA / JOINT-=DELTA (radians or metres)",
+    )
+    leaf.add_argument("--duration", type=float, metavar="S", help="fixed trajectory duration (joints.trajectory/1)")
+    leaf.add_argument("--smooth", action="store_true", help="require auto-timed C2 quintic motion (joints.smooth/1)")
+    leaf.add_argument("--speed-scale", type=float, metavar="SCALE", help="smooth speed scale in (0, 1]")
+    leaf.add_argument("--min-duration", type=float, metavar="S", help="minimum duration for smooth motion")
+    leaf.add_argument("--relative", action="store_true", help="treat all joint values as deltas from current positions")
+    leaf.add_argument("--goal-tolerance", type=float, metavar="TOL", help="tighten goal arrival tolerance")
+    leaf.add_argument("--path-tolerance", type=float, metavar="TOL", help="tighten path tracking tolerance")
     goal_options(leaf)
     leaf = command(goal, "gripper", goal_gripper, "Move a parallel gripper to a width (gripper.width/1).")
     leaf.add_argument("width", type=float, metavar="WIDTH_M", help="gap between the fingers in metres")
+    goal_options(leaf)
+    leaf = command(goal, "grasp", goal_grasp, "Close a gripper until contact and keep squeezing (gripper.grasp/1).")
+    leaf.add_argument("--min-width", type=float, metavar="M", help="minimum stopped gap proving an object is held")
+    leaf.add_argument("--max-width", type=float, metavar="M", help="maximum stopped gap expected for the object")
     goal_options(leaf)
     leaf = command(goal, "hand", goal_hand, "Move a hand to a named posture (hand.posture/1).")
     leaf.add_argument("posture", metavar="POSTURE", help="a posture the robot advertises, for example fist")
@@ -1471,16 +2112,22 @@ def _parser() -> argparse.ArgumentParser:
     leaf = command(
         goal, "pose", goal_pose, "Move a tool, such as a hand, in a straight line to a pose (tool.pose.linear/1)."
     )
-    leaf.add_argument("position", nargs=3, type=float, metavar=("X", "Y", "Z"), help="position in metres")
+    leaf.add_argument("position", nargs="*", type=float, metavar="X Y Z", help="absolute position in metres")
+    leaf.add_argument(
+        "--delta",
+        nargs=3,
+        type=float,
+        metavar=("DX", "DY", "DZ"),
+        help="relative displacement in --frame (world, base, tool, or a calibrated camera frame)",
+    )
     leaf.add_argument(
         "--orientation",
         nargs=4,
         type=float,
-        required=True,
         metavar=("QX", "QY", "QZ", "QW"),
-        help="unit quaternion, x y z w order",
+        help="unit quaternion in x y z w order (optional with --delta: keeps current orientation)",
     )
-    leaf.add_argument("--frame", default="world", help="frame of the pose (default: world)")
+    leaf.add_argument("--frame", default="world", help="frame of the pose or --delta (default: world)")
     leaf.add_argument("--speed", type=float, metavar="M_S", help="peak speed (default: the robot's)")
     leaf.add_argument("--position-tolerance", type=float, metavar="M", help="how close counts as reached")
     leaf.add_argument("--orientation-tolerance", type=float, metavar="RAD", help="how close counts as reached")
@@ -1573,8 +2220,21 @@ def _parser() -> argparse.ArgumentParser:
     command(commands, "version", version, "Print the version.")
 
     sections = {
-        "Get started": ["demo", "rigs", "install", "targets", "use", "connect", "forget", "serve"],
-        "Read the robot": ["describe", "observe", "video", "events"],
+        "Get started": [
+            "demo",
+            "service",
+            "absorb",
+            "shed",
+            "rigs",
+            "install",
+            "check",
+            "targets",
+            "use",
+            "connect",
+            "forget",
+            "serve",
+        ],
+        "Read the robot": ["describe", "observe", "ground", "record", "diff", "video", "events"],
         "Move it": ["session", "goal", "stream"],
         "Stop and recover": ["stop", "manage", "operation"],
         "Other": ["version"],
@@ -1613,6 +2273,7 @@ def _hint(args: argparse.Namespace, error: RobotError) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    absorb_mod.activate_plugins()
     arguments = sys.argv[1:] if argv is None else argv
     out = sys.stdout  # None when the command starts with standard output closed; print() then writes nothing
     if isinstance(out, io.TextIOWrapper):

@@ -4,6 +4,7 @@ model = "table.xml"
 arm = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"]
 gripper = ["finger_joint1", "finger_joint2"]
 cameras = ["wrist", "workspace"]
+tool_site = "hand"
 
 # The Panda ships without a wrist camera. This one sits 6 cm beside the hand, looking along the fingers and
 # tilted 25 degrees toward them.

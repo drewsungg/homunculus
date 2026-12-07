@@ -1776,7 +1776,7 @@ def test_a_session_held_for_a_block_is_released_however_the_block_ends(tmp_path,
         with serving(service) as url:
             store = TargetStore()
             store.connect(url, "client-token")
-            with RobotClient(store.get("fake:arm")) as robot:
+            with RobotClient(store.get("fake-arm")) as robot:
                 with robot.session() as session:
                     assert robot.describe().session.held and session.state == "active"
                 assert not robot.describe().session.held
@@ -1795,7 +1795,7 @@ def test_a_session_held_for_a_block_is_released_however_the_block_ends(tmp_path,
             def fail_save():
                 raise OSError("failed to save the session locally")
 
-            with RobotClient(store.get("fake:arm"), on_change=fail_save) as robot:
+            with RobotClient(store.get("fake-arm"), on_change=fail_save) as robot:
                 with pytest.raises(OSError, match="failed to save the session locally"), robot.session():
                     pytest.fail("the body must not run if saving the acquired session failed")
                 assert not robot.describe().session.held
@@ -2096,7 +2096,7 @@ def test_two_commands_that_save_in_the_same_instant_both_keep_what_they_learned(
 
 def test_a_late_save_cannot_attach_the_old_robots_session_to_a_replacement(tmp_path, monkeypatch):
     def robots(*args, **kwargs):
-        return httpx.Response(200, json={"robots": [{"robot_id": "fake-arm"}]})
+        return httpx.Response(200, json={"robots": [{"robot_id": "fake:arm"}]})
 
     monkeypatch.setattr(httpx, "get", robots)
     first = TargetStore(tmp_path)

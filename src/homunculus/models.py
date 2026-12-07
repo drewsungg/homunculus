@@ -10,6 +10,7 @@ runtime's ``host_monotonic`` clock, whose epoch is the ``boot_id``.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Annotated, Any, Literal, Self
 
@@ -36,6 +37,7 @@ ERROR_STATUS: dict[str, int] = {
     "unknown_target": 422,
     "unsupported_parameter": 422,
     "unsupported_sensor": 422,
+    "uncalibrated_sensor": 422,
     "limit_exceeded": 422,
     "unsupported_operation": 501,
     "profile_unavailable": 409,
@@ -126,6 +128,7 @@ class JointTrajectoryGoal(Model):
     target: str
     joints: list[str] = Field(min_length=1)
     points: list[TrajectoryPoint] = Field(min_length=1)
+    blend_radius_rad: float | None = Field(default=None, gt=0)
     # A client may tighten these; omitted values resolve to the binding's.
     path_tolerance: float | None = Field(default=None, gt=0)
     goal_tolerance: float | None = Field(default=None, gt=0)
@@ -153,6 +156,13 @@ class GripperWidthGoal(Model):
     after: Literal["hold"] = "hold"
 
 
+class ToolPoseDelta(Model):
+    """Translation and rotation about the fixed axes named by the tool goal's frame_id."""
+
+    position_m: list[float] = Field(default=[0.0, 0.0, 0.0], min_length=3, max_length=3)
+    orientation_xyzw: list[float] = Field(default=[0.0, 0.0, 0.0, 1.0], min_length=4, max_length=4)
+
+
 class ToolPoseGoal(Model):
     """Move a declared tool origin along a straight segment to a pose, turning by the shortest rotation.
 
@@ -163,12 +173,22 @@ class ToolPoseGoal(Model):
     profile: Literal["tool.pose.linear/1"]
     target: str
     frame_id: str = "world"
-    position_m: list[float] = Field(min_length=3, max_length=3)
-    orientation_xyzw: list[float] = Field(min_length=4, max_length=4)
+    position_m: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    orientation_xyzw: list[float] | None = Field(default=None, min_length=4, max_length=4)
+    delta_pose: ToolPoseDelta | None = None
     speed_m_s: float | None = Field(default=None, gt=0)
     position_tolerance_m: float | None = Field(default=None, gt=0)
     orientation_tolerance_rad: float | None = Field(default=None, gt=0)
     after: Literal["hold"] = "hold"
+
+    @model_validator(mode="after")
+    def _one_pose(self) -> Self:
+        if self.delta_pose is not None:
+            if self.position_m is not None or self.orientation_xyzw is not None:
+                raise ValueError("delta_pose cannot be combined with an absolute pose")
+        elif self.position_m is None or self.orientation_xyzw is None:
+            raise ValueError("give position_m and orientation_xyzw, or delta_pose")
+        return self
 
 
 class UnregisteredProfile(Model):
@@ -257,6 +277,8 @@ class JointTrajectoryLimits(Model):
     goal_tolerance: float
     settle_velocity: float
     settle_time_s: float
+    max_settle_wait_s: float = Field(default=2.0, gt=0)
+    max_blend_radius_rad: float | None = Field(default=None, gt=0)
 
 
 class HandPostureLimits(Model):
@@ -299,6 +321,8 @@ class ToolPoseLimits(Model):
     max_orientation_tolerance_rad: float
     settle_time_s: float
     max_settle_wait_s: float  # after the segment ends; a pose not reached by then fails the goal
+    trapezoid_acceleration_m_s2: float | None = Field(default=None, ge=0.05)
+    turn_equivalent_m_per_rad: float | None = Field(default=None, gt=0)
 
 
 # The limits a binding declares, for any registered profile; their `profile` field names which.
@@ -331,6 +355,7 @@ class ProfileBinding(Model):
 
 Condition = Literal["ready", "active", "stopping", "faulted", "recovering"]
 Provenance = Literal["sensed", "estimated", "simulation_ground_truth", "fake"]
+CalibrationStatus = Literal["sim_exact", "calibrated", "nominal", "uncalibrated"]
 
 
 class BackendInfo(Model):
@@ -399,6 +424,7 @@ class ServiceLimits(Model):
     max_deadline_s: float = 600.0
     observation_retention: int = 256
     observation_wait_max_s: float = 5.0
+    tick_retention: int = 6000
     image_store_bytes: int = 64 * 1024 * 1024
     event_retention: int = 1024
     max_event_subscribers: int = 8
@@ -465,6 +491,16 @@ class Pose(Model):
     orientation_xyzw: Annotated[list[float], Field(min_length=4, max_length=4)]
 
 
+class FrameTransform(Model):
+    """One directed edge parent -> child in the robot's live kinematic frame tree."""
+
+    parent: str
+    child: str
+    position_m: Annotated[list[float], Field(min_length=3, max_length=3)]
+    orientation_xyzw: Annotated[list[float], Field(min_length=4, max_length=4)]
+    calibration: CalibrationStatus
+
+
 class CameraImage(Model):
     """What a camera recorded, without the bytes, and what it takes to turn a pixel into a direction.
 
@@ -472,6 +508,8 @@ class CameraImage(Model):
     focal_px (x, y) and principal point principal_px (x, y), in pixels from the top-left corner. camera_pose is
     where the camera was at capture, with optical axes: x right, y down, z forward. A depth image holds float32
     metres along z, pixel for pixel with the rgb image it was captured with.
+
+    When `calibration == "uncalibrated"`, intrinsics and pose MUST be None rather than fabricated.
     """
 
     kind: Literal["rgb", "depth"]
@@ -481,9 +519,68 @@ class CameraImage(Model):
     clock_id: str
     clock_epoch: str
     capture_time_ns: str
+    calibration: CalibrationStatus = "sim_exact"
+    focal_px: Annotated[list[float], Field(min_length=2, max_length=2)] | None = None
+    principal_px: Annotated[list[float], Field(min_length=2, max_length=2)] | None = None
+    camera_pose: Pose | None = None
+
+    @model_validator(mode="after")
+    def _calibration_matches_fields(self) -> Self:
+        fields = (self.focal_px, self.principal_px, self.camera_pose)
+        if self.calibration == "uncalibrated":
+            if any(value is not None for value in fields):
+                raise ValueError(
+                    "uncalibrated camera images must leave focal_px, principal_px, and camera_pose as None"
+                )
+        elif any(value is None for value in fields):
+            raise ValueError(f"calibration={self.calibration!r} requires focal_px, principal_px, and camera_pose")
+        return self
+
+
+class CameraCalibration(Model):
+    """Measured intrinsics and extrinsics for one physical camera relative to `parent_frame`."""
+
+    parent_frame: str = Field(min_length=1)
     focal_px: Annotated[list[float], Field(min_length=2, max_length=2)]
     principal_px: Annotated[list[float], Field(min_length=2, max_length=2)]
-    camera_pose: Pose
+    position_m: Annotated[list[float], Field(min_length=3, max_length=3)]
+    orientation_xyzw: Annotated[list[float], Field(min_length=4, max_length=4)]
+    reprojection_error_px: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _valid_optics(self) -> Self:
+        if any(not math.isfinite(f) or f <= 0.0 for f in self.focal_px):
+            raise ValueError("focal_px entries must be finite and positive")
+        if any(not math.isfinite(v) for v in (*self.principal_px, *self.position_m, *self.orientation_xyzw)):
+            raise ValueError("calibration numeric values must be finite")
+        if math.sqrt(sum(v * v for v in self.orientation_xyzw)) <= 1e-12:
+            raise ValueError("orientation_xyzw must be a non-zero quaternion")
+        return self
+
+
+class RobotCalibration(Model):
+    """Boundary-validated per-unit hardware calibration file ($HOMUNCULUS_HOME/calibration/<robot_id>.json)."""
+
+    joint_min_override: dict[str, float] = Field(default_factory=dict)
+    joint_max_override: dict[str, float] = Field(default_factory=dict)
+    gripper_empty_rad: float | None = None
+    gripper_open_rad: float | None = None
+    gripper_max_width_m: float | None = Field(default=None, gt=0.0)
+    cameras: dict[str, CameraCalibration] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _valid_ranges(self) -> Self:
+        for joint, low in self.joint_min_override.items():
+            high = self.joint_max_override.get(joint)
+            if high is not None and low >= high:
+                raise ValueError(f"joint {joint!r} min override ({low}) must be less than max override ({high})")
+        if (
+            self.gripper_empty_rad is not None
+            and self.gripper_open_rad is not None
+            and self.gripper_open_rad <= self.gripper_empty_rad
+        ):
+            raise ValueError("gripper_open_rad must be greater than gripper_empty_rad")
+        return self
 
 
 class ImageHandle(CameraImage):
@@ -504,6 +601,27 @@ class Observation(Model):
     samples: dict[str, Sample]
     resources: list[ResourceStatus]
     images: list[ImageHandle] = []
+    transforms: list[FrameTransform] = []
+
+
+class Tick(Model):
+    """One control-loop measurement snapshot retained for high-rate telemetry reads."""
+
+    sequence: int
+    context_id: str
+    execution_time_s: float
+    host_time_ns: str
+    samples: dict[str, Sample]
+    holding: dict[str, dict[str, float]] = {}
+    transforms: list[FrameTransform] = []
+
+
+class TickBatch(Model):
+    """Retained ticks above a cursor, plus whether older ticks rotated out before that cursor."""
+
+    ticks: list[Tick]
+    gap: bool
+    latest_sequence: int = 0
 
 
 class VideoLink(Model):
@@ -721,6 +839,13 @@ class ManagementRequest(Model):
     context_id: str
     operation: str
     parameters: dict[str, Any] = {}
+
+
+class OperationSpec(Model):
+    """One management operation a backend advertises and whether it resets the execution context."""
+
+    name: str
+    scope: Literal["live", "context_reset"] = "context_reset"
 
 
 class Operation(Model):

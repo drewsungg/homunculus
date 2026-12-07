@@ -18,7 +18,9 @@ goal goal-cb9148d1d4b3: succeeded (completed)
 A goal succeeds only when the robot's own measurements show it finished. Elapsed time is not
 enough. The result also says what the robot holds afterwards.
 
-This is a prototype. **It has never been connected to a physical robot.**
+Core ships fake robots, MuJoCo rigs, and the benchmark task adapter. Drivers for physical robots
+stay outside this repository and plug in through `--backend MODULE:FUNCTION` or the
+`homunculus.backends` Python entry-point group.
 
 ### What the agent sees
 
@@ -62,7 +64,7 @@ the first time its rig is used, each under its own license. Objects: [Google Sca
 | `fake` | `fake:arm` (the joints and gripper of the Franka Emika Panda) and `fake:g1` (walking base and hand), no physics | That the protocol behaves correctly |
 | `mujoco` | One [rig](#rigs): `panda` (Franka Emika Panda at a table), `so101` (SO-101 at a desk), `ur5e` (UR5e at a bench), or a rig folder of your own. The robots are from [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) | Simulated physics |
 | `task` | One downloaded G1 benchmark task, run by its own simulator and graded by its own verifier | Simulated physics of that task |
-| `MODULE:FUNCTION` | Your own robot or simulator: a `Backend` subclass, such as [`examples/lift.py`](examples/lift.py) | What your backend measures |
+| `NAME` or `MODULE:FUNCTION` | Your own robot or simulator: an installed `homunculus.backends` entry point or a `Backend` factory such as [`examples/lift.py`](examples/lift.py) | What your backend measures (simulated or real hardware) |
 
 [Your own robot](docs/guide.md#your-own-robot) in the guide covers a backend of your own, and
 [Rigs](docs/guide.md#rigs) covers a MuJoCo model of your own.
@@ -180,23 +182,26 @@ path with the lens and where the camera was. An agent opens the file to see it.
 $ homunculus -t panda observe --camera wrist --camera workspace
   ...
   image wrist rgb 640x480 image/jpeg: /Users/you/.homunculus/images/wrist-rgb-img-ccf5a695-1.jpg
-    lens [433, 433] px focal, centre [320, 240] px; camera at [0.4555, 0.1189, 0.2945] m,
+    [sim_exact] lens [433, 433] px focal, centre [320, 240] px; camera at [0.4555, 0.1189, 0.2945] m,
     orientation xyzw [0.6919, 0.6928, 0.1421, 0.1454] in world (optical axes: x right, y down, z
     forward)
   image workspace rgb 640x480 image/jpeg: /Users/you/.homunculus/images/workspace-rgb-img-ccf5a695-2.jpg
     ...
 ```
 
-Every backend states its images the same way, whatever produced them: undistorted, with focal
-lengths and principal point in pixels, and the camera's pose at capture with optical axes. With
-those, a pixel and its depth give a point in metres. A camera that is only for people watching
-(`overview` on `panda`) plays with `homunculus video` but is never in an observation.
+Every backend states its images the same way, whatever produced them: undistorted, with a
+`calibration` status (`sim_exact`, `calibrated`, `nominal`, or `uncalibrated`). When calibrated, the
+image includes focal lengths, principal point in pixels, and the camera's pose at capture with
+optical axes; an uncalibrated camera leaves lens and pose unset rather than inventing numbers, and
+`homunculus ground project` / `unproject` refuse it with `uncalibrated_sensor`. A camera that is
+only for people watching (`overview` on `panda`) plays with `homunculus video` but is never in an
+observation.
 
 A robot refuses what it does not support before anything is sent:
 
 ```console
 $ homunculus -t fake:g1 goal joints joint4=-2.2
-error: fake-g1 does not offer joints.trajectory/1 as a goal; it offers: base.planar_velocity/1 on 'base' (goal/stream), hand.posture/1 on 'left_hand' (goal) [unsupported_profile]
+error: fake:g1 does not offer joints.trajectory/1 as a goal; it offers: base.planar_velocity/1 on 'base' (goal/stream), hand.posture/1 on 'left_hand' (goal) [unsupported_profile]
 ```
 
 ## Commands
@@ -204,26 +209,33 @@ error: fake-g1 does not offer joints.trajectory/1 as a goal; it offers: base.pla
 | Command | Does |
 | --- | --- |
 | `homunculus demo start [RIG] / stop / status` | Run a local demo service in the background: fake robots, or a rig |
+| `homunculus service start [RIG] / stop / status` | Manage a background service for any backend (`--backend`, `--home`) |
 | `homunculus rigs`, `install RIG` | List the rigs that ship; download a rig's robot and check that the rig works |
+| `homunculus check [--out DIR]` | Qualify any connected robot over `RobotClient` and optionally write a `trace-v1` bundle |
 | `homunculus targets`, `use`, `connect`, `forget` | Manage the robots the CLI knows about |
 | `homunculus serve [RIG]` | Run a service in the foreground |
-| `homunculus describe` | Show profiles, limits, units, frames and current state |
-| `homunculus observe [--camera NAME] [--save DIR]` | Read measurements; with `--camera`, save the robot's camera images and print their paths |
+| `homunculus describe` | Show profiles, limits, units, frames, cameras and current state |
+| `homunculus observe [--camera NAME] [--follow]` | Read measurements (or stream periodically with `--follow`), saving camera images when asked |
+| `homunculus ground pose / project / unproject` | Query live kinematic transforms and calibrated camera projection |
+| `homunculus record --out DIR [--camera NAME]` | Record control-rate ticks and periodic frames into a `trace-v1` bundle |
+| `homunculus diff TRACE_A TRACE_B` | Compare two `trace-v1` bundles (RMSE, peak delta, bias, final delta) |
 | `homunculus video CAMERA` | Print a link that plays a camera live in a browser, the robot's or a spectator's |
 | `homunculus session open / renew / close` | Take, extend or release control |
-| `homunculus goal joints / gripper / hand / pose / base` | Request one finite movement |
+| `homunculus goal joints / gripper / grasp / hand / pose / base` | Request one finite movement (`joints` auto-uses `joints.smooth/1`, supports `+=`/`-=`; `pose` supports `--delta`) |
 | `homunculus goal submit --file move.json` | Request any movement written as JSON |
 | `homunculus goal inspect / cancel` | Follow or stop the last goal |
 | `homunculus stream open / update / inspect / close` | Continuous velocity targets that expire unless renewed |
 | `homunculus stop [--operator]` | Stop everything and wait until standstill is measured |
-| `homunculus manage recover / world.reset` | Operator operations the robot advertises |
+| `homunculus manage OPERATION` | Operator operations the robot advertises (live ops like `recover`, or context resets like `world.reset`) |
 | `homunculus operation inspect` | Follow a stop or an operator operation |
 | `homunculus events [--follow]` | Numbered runtime events |
 
 Every command has `--help`. Useful flags on goals: `--wait`, `--dry-run` (check without
 moving), `--request-id ID` (a retry never runs twice), `--max-execution S`, `--after GOAL_ID` (start
 once that goal succeeds), `--replace GOAL_ID` (take the place of a queued goal, or of a moving one where
-the profile is `replaceable` in `homunculus --json describe`; nothing on the `task` backend is).
+the profile is `replaceable` in `homunculus --json describe`; nothing on the `task` backend is), and
+`--frames N [--camera NAME] [--contact-sheet] --save DIR` (with `--wait`, record a `trace-v1` bundle
+of control-rate ticks and uniformly spaced camera frames).
 
 ## Output and exit codes
 
@@ -260,7 +272,8 @@ refused with `session_conflict`. Leave it out to work in the CLI's session.
 
 ## Limitations
 
-- No physical robot, vendor SDK or native controller is connected.
+- Core ships no hardware-specific robot drivers; physical robot backends live in separate packages or
+  branches and plug in via `--backend` entry points or `MODULE:FUNCTION`.
 - It needs a POSIX system. Windows is not supported.
 - The fake robots show protocol behaviour only. `fake:g1` has no balance or gait.
 - The service is plain HTTP on 127.0.0.1 with static tokens. Do not expose it to a network.
@@ -274,11 +287,13 @@ refused with `session_conflict`. Leave it out to work in the CLI's session.
 - Implemented profiles: `joints.trajectory/1`, `joints.smooth/1`, `gripper.width/1`,
   `gripper.grasp/1`, `hand.posture/1`, `tool.pose.linear/1`, `base.planar_velocity/1`. No backend
   offers all of them; `homunculus describe` lists a robot's own.
-  - `tool.pose.linear/1` (`goal pose`) and `gripper.grasp/1` are offered by the `task` backend only.
-    `gripper.grasp/1` has no command of its own: submit it with `goal submit --file`.
-  - `joints.smooth/1` is offered by `fake:arm` and the `mujoco` backend, with `--backend-arg
-    smooth=true`. It also goes through `goal submit --file`.
+  - `tool.pose.linear/1` (`goal pose`, including `--delta`) is offered by the `task` backend and by
+    any MuJoCo rig whose `rig.toml` names `tool_site` (including shipped `panda`, `so101`, and `ur5e`).
+  - `gripper.grasp/1` (`goal grasp`) is offered by the `task` backend and any external backend that binds it.
+  - `joints.smooth/1` is offered by `fake:arm` and `mujoco` with `--backend-arg smooth=true`. `goal joints`
+    uses it automatically when `--duration` is omitted (or when `--smooth` is passed).
   - `gripper.width/1` completes on the measured width only. Completion on contact is refused.
+- `--contact-sheet` requires Pillow (included in the `[mujoco]` extra).
 - The `task` backend walks, moves either hand or both together to a pose, grips with the left jaws
   and sets the right hand's posture. It has no joint control and no streams. There is no obstacle
   planning, no way to command a force, and a base goal cannot reliably move a few centimetres.
@@ -290,8 +305,9 @@ refused with `session_conflict`. Leave it out to work in the CLI's session.
 
 ## Documentation
 
-- [Usage guide](docs/guide.md): streams, stopping and recovery, units and clocks, JSON request
-  files, the MuJoCo and task backends, adding your own robot, running your own service, and
+- [Usage guide](docs/guide.md): background services, streams, stopping and recovery, telemetry and
+  `trace-v1` diffing, frames/grounding/calibration, `homunculus check`, units and clocks, JSON
+  request files, the MuJoCo and task backends, adding and packaging your own robot backend, and
   where files are stored.
 
 ## Third-party files
@@ -318,8 +334,10 @@ uv run ruff check && uv run ruff format --check
 
 Code is in `src/homunculus/`: `cli.py` (commands and output), `client.py` (HTTP client and
 saved targets), `server.py` (HTTP service and backend loading), `runtime.py` (sessions, goals,
-streams, stops, and the `Backend` base class), `profiles.py` (what each motion profile means,
-and the judges that decide success), `grasp.py` and `smooth.py` (the two profiles defined outside
-it), `models.py` (shared types), `backends/`, and `rigs/` (the rigs that ship, and the reader of
-`rig.toml`). The MuJoCo tests download three robots from
-Menagerie, 9.3 MB, the first time they run.
+streams, stops, and the `Backend` base class), `history.py` (in-memory observations, images,
+events, and control-rate ticks), `profiles.py` (what each motion profile means, and the judges that
+decide success), `grasp.py` and `smooth.py` (profiles defined outside it), `kinematics.py` (frame-tree
+math, pinhole projection, calibration loading, and MuJoCo FK/IK), `trace.py` (`trace-v1` capture,
+contact sheets, and diffing), `check.py` (universal `homunculus check`), `models.py` (shared types),
+`backends/`, and `rigs/` (the rigs that ship, and the reader of `rig.toml`). The MuJoCo tests
+download three robots from Menagerie, 9.3 MB, the first time they run.

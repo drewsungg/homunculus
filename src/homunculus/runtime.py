@@ -43,6 +43,7 @@ from .models import (
     Contract,
     ControlLoop,
     Event,
+    FrameTransform,
     Goal,
     GoalResult,
     GoalSpec,
@@ -51,6 +52,7 @@ from .models import (
     ManagementRequest,
     Observation,
     Operation,
+    OperationSpec,
     ProfileBinding,
     ResourceStatus,
     Retained,
@@ -68,6 +70,7 @@ from .models import (
     StreamUpdate,
     StreamUpdateResult,
     TargetAck,
+    TickBatch,
     Unavailable,
     ValidateRequest,
     Validation,
@@ -139,8 +142,9 @@ class BackendFacts:
     bindings: list[ProfileBinding]
     # Groups of resources whose controllers are validated to run at the same time.
     concurrent: list[list[str]]
-    management: list[str]
+    management: list[OperationSpec]
     period_s: float
+    stop_requires_session: bool = True
 
 
 @dataclass
@@ -158,8 +162,11 @@ class Feedback:
     holding: dict[str, dict[str, float]] = field(default_factory=dict)
     # Per resource: controller's current joint reference for smooth mid-motion handoffs.
     references: dict[str, JointReference] = field(default_factory=dict)
+    # Live kinematic transforms (parent -> child) in this reading.
+    transforms: list[FrameTransform] = field(default_factory=list)
     # Host time the backend did not turn into execution time, in total for the current world.
     lag_s: float | None = None
+    context_reset_reason: str | None = None
 
 
 @dataclass
@@ -309,6 +316,7 @@ class _Management:
     operation: Operation
     result: Future[dict[str, Any]]
     deadline: float | None
+    scope: Literal["live", "context_reset"] = "context_reset"
 
 
 def _ns(seconds: float) -> str:
@@ -338,6 +346,7 @@ class Runtime:
         self._limits = (limits or ServiceLimits()).model_copy(update={"journal_quota": journal.quota})
         self._history = History(robot_id, boot_id, self._limits)
         self._lock = threading.RLock()
+        self._state_changed = threading.Condition(self._lock)
         self._admission = threading.Lock()
         self._facts = backend.describe()
         unregistered = sorted({binding.profile for binding in self._facts.bindings} - PROFILES.keys())
@@ -414,6 +423,16 @@ class Runtime:
             self._feedback = self._read_backend()
             self._feedback_time = now
             self._state_sequence += 1
+            if reason := self._feedback.context_reset_reason:
+                self._change_context(reason, now)
+            self._history.record_tick(
+                context_id=self.context_id,
+                execution_time_s=self._feedback.execution_time_s,
+                now=now,
+                samples=self._feedback.samples,
+                holding=self._feedback.holding,
+                transforms=self._feedback.transforms,
+            )
 
             self._settle_resources(now)
             self._progress_goals(now)
@@ -499,6 +518,11 @@ class Runtime:
                 epoch=self.boot_id,
                 description="runtime clock for issue times, sessions, wall deadlines, and stream freshness",
             )
+            frames = list(
+                dict.fromkeys(
+                    [*facts.frames, *(name for tf in self._feedback.transforms for name in (tf.parent, tf.child))]
+                )
+            )
             return RobotDescription(
                 robot_id=self.robot_id,
                 boot_id=self.boot_id,
@@ -509,12 +533,12 @@ class Runtime:
                 mode=facts.mode,
                 clock_mode=facts.clock_mode,
                 clocks=[host_clock, *facts.clocks],
-                frames=facts.frames,
+                frames=frames,
                 sensors=facts.sensors,
                 resources=self._resource_statuses(),
                 profiles=[self._availability(binding) for binding in facts.bindings],
                 concurrent_groups=facts.concurrent,
-                management=facts.management,
+                management=[op.name for op in facts.management],
                 session=SessionStatus(
                     held=session is not None,
                     principal=session.public.principal if session else None,
@@ -609,6 +633,10 @@ class Runtime:
         with self._lock:
             return self._history.events(after)
 
+    def ticks(self, after: int = 0, limit: int = 2000) -> TickBatch:
+        with self._lock:
+            return self._history.ticks(after=after, limit=limit).model_copy(deep=True)
+
     def _resource_statuses(self) -> list[ResourceStatus]:
         """Snapshot every resource with its derived queue of accepted-but-waiting goals."""
         queued: dict[str, list[str]] = {rid: [] for rid in self._resources}
@@ -629,6 +657,7 @@ class Runtime:
             samples=self._feedback.samples,
             resources=self._resource_statuses(),
             images=images,
+            transforms=self._feedback.transforms,
         )
 
     # ------------------------------------------------------------------
@@ -653,10 +682,14 @@ class Runtime:
                 self._check_context(request.context_id)
                 lifetime = self._lifetime(request.lifetime_wall_s, self._limits.default_session_lifetime_wall_s)
                 if request.takeover:
-                    if not principal.operator:
-                        raise RobotError("permission_denied", "takeover needs operator permission")
-                    # Revoke first. The old owner's activity must finish stopping before anyone else may command.
-                    self._end_session("revoked", "operator_takeover", now)
+                    own = self._session is not None and self._session.public.principal == principal.name
+                    if not principal.operator and self._session is not None and not own:
+                        raise RobotError(
+                            "permission_denied", "taking another principal's session needs operator permission"
+                        )
+                    # The old session's activity must finish stopping before any new session can command.
+                    reason = "operator_takeover" if principal.operator else "same_principal_takeover"
+                    self._end_session("revoked", reason, now)
                 if self._session is not None:
                     holder = self._session
                     raise RobotError(
@@ -859,13 +892,13 @@ class Runtime:
                             if target.contract.after_goal_id is not None
                             else None
                         )
-                        self._check_start(contract, now, after=parent)
+                        self._check_start(contract, now, after=parent, deadline_request=request.goal)
                     else:
                         reference = self._feedback.references.get(contract.resources[0])
-                        self._check_start(contract, now, reference=reference)
+                        self._check_start(contract, now, reference=reference, deadline_request=request.goal)
                 else:
                     predecessor = self._predecessor(request.goal.after_goal_id) if request.goal.after_goal_id else None
-                    self._check_start(contract, now, after=predecessor)
+                    self._check_start(contract, now, after=predecessor, deadline_request=request.goal)
                 return Validation(resources=contract.resources, contract=contract)
             binding = find_binding(self._facts.bindings, request.stream.profile, request.stream.target, "stream")
             self._require_available(binding)
@@ -873,6 +906,10 @@ class Runtime:
 
     def submit_goal(self, principal: Principal, request: GoalSubmit) -> Goal:
         body = request.model_dump(mode="json")
+        # Preserve request hashes written before these optional action fields were introduced.
+        for field_name in ("delta_positions", "shortest_turn", "delta_pose", "blend_radius_rad"):
+            if not body["action"].get(field_name):
+                body["action"].pop(field_name, None)
         with self._admission:
             prior = self._replay(principal, request.request_id, body, "goal")
             if prior is not None:
@@ -896,11 +933,11 @@ class Runtime:
                         )
                         contract.after_goal_id = target_goal.contract.after_goal_id
                         waiting = parent is not None and parent.state not in TERMINAL_GOAL_STATES
-                        self._check_start(contract, now, after=parent)
+                        self._check_start(contract, now, after=parent, deadline_request=request)
                         self._check_free(contract.resources, after=parent, ignore=ignore)
                     else:
                         reference = self._feedback.references.get(contract.resources[0])
-                        self._check_start(contract, now, reference=reference)
+                        self._check_start(contract, now, reference=reference, deadline_request=request)
                         self._check_free(contract.resources, ignore=ignore)
                 else:
                     predecessor = (
@@ -923,7 +960,7 @@ class Runtime:
                                 parameter="max_queued_goals",
                                 maximum=self._limits.max_queued_goals,
                             )
-                    self._check_start(contract, now, after=predecessor)
+                    self._check_start(contract, now, after=predecessor, deadline_request=request)
                     self._check_free(contract.resources, after=predecessor)
                 goal = Goal(
                     goal_id=_new_id("goal"),
@@ -1040,8 +1077,13 @@ class Runtime:
                 self._history.emit("goal.accepted", now, goal_id=goal.goal_id, profile=contract.action.profile)
                 return goal.model_copy(deep=True)
 
-    def goal(self, goal_id: str) -> Goal:
-        with self._lock:
+    def goal(self, goal_id: str, *, after_state: str | None = None, wait_s: float = 0.0) -> Goal:
+        with self._state_changed:
+            if wait_s and after_state is not None and after_state not in TERMINAL_GOAL_STATES:
+                self._state_changed.wait_for(
+                    lambda: (record := self._goals.get(goal_id)) is None or record.goal.state != after_state,
+                    timeout=min(wait_s, self._limits.observation_wait_max_s),
+                )
             record = self._goals.get(goal_id)
             if record is not None:
                 return record.goal.model_copy(deep=True)
@@ -1276,6 +1318,7 @@ class Runtime:
         *,
         after: Goal | None = None,
         reference: JointReference | None = None,
+        deadline_request: GoalSpec | None = None,
     ) -> Action:
         """Run at admission and again at dispatch: nothing starts on unmeasured or changed state.
 
@@ -1292,10 +1335,24 @@ class Runtime:
                 self._feedback.execution_time_s,
                 reference=reference,
             )
-        if reading is not None:
-            action = PROFILES[contract.action.profile].activate(contract.action, contract.limits, reading)
-        else:
-            action = contract.action
+        profile = PROFILES[contract.action.profile]
+        action = profile.activate(contract.action, contract.limits, reading) if reading is not None else contract.action
+        if profile.planned_duration_s is not None:
+            planned = profile.planned_duration_s(action, contract.limits, reading) if reading is not None else None
+            bounds = ("max_execution_s", "max_wall_s") if self._facts.clock_mode == "realtime" else ("max_execution_s",)
+            for name in bounds:
+                limit = getattr(contract, name)
+                if deadline_request is not None and getattr(deadline_request, name) is None:
+                    estimate = planned if planned is not None else getattr(contract.limits, "max_duration_s", 0.0)
+                    limit = max(limit, estimate + contract.limits.max_settle_wait_s + 5.0)
+                    setattr(contract, name, min(limit, self._limits.max_deadline_s))
+                    limit = getattr(contract, name)
+                if planned is not None and limit <= planned + contract.limits.settle_time_s:
+                    minimum = planned + contract.limits.settle_time_s
+                    raise RobotError(
+                        "limit_exceeded", f"{name}={limit:g} must exceed {minimum:g} s for motion and settling",
+                        parameter=name, value=limit, minimum=minimum,
+                    )
         conditions = contract.start_conditions
         if conditions is None:
             return action
@@ -1471,6 +1528,7 @@ class Runtime:
             command = GoalCommand.model_construct(**dict(contract), judge=judge)
         goal.activated_time_ns = _ns(now)
         goal.state = "executing"
+        self._state_changed.notify_all()
         for rid in contract.resources:
             status = self._resources[rid].status
             status.condition, status.activity, status.retained = "active", goal.goal_id, None
@@ -1566,8 +1624,16 @@ class Runtime:
                             record, _Ending("failed", verdict.error, verdict.detail, verdict.measurements), now
                         )
                         continue
-                    if status.phase != "done":
-                        goal.state = status.phase
+                    controller_settled = (
+                        not self._backend.reports_goal_samples
+                        and status.phase == "finishing"
+                        and verdict is not None
+                        and verdict.phase == "done"
+                    )
+                    if status.phase != "done" and not controller_settled:
+                        if goal.state != status.phase:
+                            goal.state = status.phase
+                            self._state_changed.notify_all()
                         continue
                     if verdict is None or verdict.phase != "done":
                         ending = _Ending("failed", "completion_unverified", "measurements did not verify completion")
@@ -1603,6 +1669,7 @@ class Runtime:
         elif goal.state in ("executing", "finishing"):
             record.ending = ending
             goal.state = "stopping"
+            self._state_changed.notify_all()
             self._begin_stop(goal.contract.resources, now)
             self._history.emit("goal.stopping", now, goal_id=goal.goal_id, reason=ending.reason)
         else:
@@ -1660,6 +1727,7 @@ class Runtime:
     ) -> None:
         goal = record.goal
         goal.state = state
+        self._state_changed.notify_all()
         goal.finished_time_ns = _ns(now)
         goal.result = GoalResult(
             reason=reason,
@@ -1975,14 +2043,19 @@ class Runtime:
     def stop(self, principal: Principal, authority: Authority) -> Operation:
         """Stop current commands and retained targets under the mode's fallback.
 
-        An owner stops with its session. An operator needs neither a session nor
-        a matching context, so restart or expiry cannot disable stopping.
+        Hardware with a session-independent stop accepts it from any authenticated principal.
         """
         with self._lock:
             now = self._clock.now()
             self._expire(now)
-            self._may_end(principal, authority)
+            if self._facts.stop_requires_session:
+                self._may_end(principal, authority)
             self._stop_generation += 1
+            if not self._facts.stop_requires_session:
+                # A pending gripper or motor-enable command must not undo a hardware stop on the next tick.
+                while self._management:
+                    pending, _ = self._management.popleft()
+                    self._finish_operation(pending, now, "stopped", "stopped before dispatch")
             operation = self._new_operation("stop", principal, now)
             self._operations[operation.operation_id] = operation
             # Every resource is awaited, including a faulted resource whose standstill could not be confirmed.
@@ -2157,12 +2230,13 @@ class Runtime:
                 now = self._clock.now()
                 self._expire(now)
                 self._check_context(request.context_id)
-                if request.operation not in self._facts.management:
+                supported = [op.name for op in self._facts.management]
+                if request.operation not in supported:
                     raise RobotError(
                         "unsupported_operation",
                         f"{request.operation} is not available on this robot",
                         operation=request.operation,
-                        supported=self._facts.management,
+                        supported=supported,
                     )
                 operation = self._new_operation(request.operation, principal, now)
                 # Journalled before it is kept: a request the journal refuses leaves no operation behind.
@@ -2187,8 +2261,13 @@ class Runtime:
                 )
                 return operation.model_copy(deep=True)
 
-    def operation(self, operation_id: str) -> Operation:
-        with self._lock:
+    def operation(self, operation_id: str, *, after_state: str | None = None, wait_s: float = 0.0) -> Operation:
+        with self._state_changed:
+            if wait_s and after_state == "running":
+                self._state_changed.wait_for(
+                    lambda: (operation := self._operations.get(operation_id)) is None or operation.state != after_state,
+                    timeout=min(wait_s, self._limits.observation_wait_max_s),
+                )
             operation = self._operations.get(operation_id)
             if operation is not None:
                 return operation.model_copy(deep=True)
@@ -2220,7 +2299,13 @@ class Runtime:
                 self._finish_operation(operation, now, "backend_error", "the management command timed out in the queue")
             else:
                 try:
-                    self._complete_transition(operation, now, result.result(), reset_resources=False)
+                    self._complete_transition(
+                        operation,
+                        now,
+                        result.result(),
+                        reset_resources=False,
+                        rotate_context=pending.scope == "context_reset",
+                    )
                 except RobotError as error:
                     self._finish_operation(operation, now, error.code, error.message)
                 except Exception as error:
@@ -2232,10 +2317,13 @@ class Runtime:
             try:
                 # An operation queued behind one that changed the context was not addressed to the new one.
                 self._check_context(operation.context_id)
-                if operation.kind == "recover":
+                spec = next((op for op in self._facts.management if op.name == operation.kind), None)
+                if spec is None:
+                    raise RobotError("unsupported_operation", f"{operation.kind} is no longer available on this robot")
+                if spec.name == "recover":
                     self._start_recovery(operation, request, now)
                 else:
-                    self._transition(operation, request, now)
+                    self._transition(operation, request, now, scope=spec.scope)
             except RobotError as error:
                 self._finish_operation(operation, now, error.code, error.message)
             except Exception as error:
@@ -2243,7 +2331,10 @@ class Runtime:
                 self._finish_operation(operation, now, "backend_error", str(error))
 
     def _start_recovery(self, operation: Operation, request: ManagementRequest, now: float) -> None:
-        faulted = [rid for rid, r in self._resources.items() if r.status.condition == "faulted"]
+        faulted = [
+            rid for rid, r in self._resources.items()
+            if r.status.condition == "faulted" or (r.status.condition == "ready" and not self._valid(rid))
+        ]
         if not faulted:
             self._finish_operation(operation, now, None, None, {"recovered": []})
             return
@@ -2257,29 +2348,52 @@ class Runtime:
         self._awaited[operation.operation_id] = faulted
         operation.outcome = {"recovering": faulted}
 
-    def _transition(self, operation: Operation, request: ManagementRequest, now: float) -> None:
-        """A barrier such as world reset: end everything, change the world, start a new context."""
+    def _transition(
+        self,
+        operation: Operation,
+        request: ManagementRequest,
+        now: float,
+        *,
+        scope: Literal["live", "context_reset"],
+    ) -> None:
+        """End active motion and run a management operation; rotate context only for context_reset."""
+        active_resources: set[str] = set()
         for record in self._goals.values():
             if record.goal.state not in TERMINAL_GOAL_STATES:
+                active_resources.update(record.goal.contract.resources)
                 self._finish_goal(
                     record, "interrupted", operation.kind, now, detail="interrupted by a management operation"
                 )
         for stream in self._streams.values():
             if stream.stream.state != "closed":
+                active_resources.update(stream.stream.resources)
                 self._close_stream(stream, "interrupted", now, operation.kind)
         for operation_id in list(self._awaited):
             self._finish_operation(self._operations[operation_id], now, "interrupted", f"overtaken by {operation.kind}")
         self._awaited.clear()
-        # Queue the fallback first: if the backend refuses the transition, this tick still stops old motion.
-        self._begin_stop(list(self._resources), now)
+        if scope == "context_reset":
+            # Queue the fallback first: if the backend refuses the transition, this tick still stops old motion.
+            self._begin_stop(list(self._resources), now)
+        elif active_resources:
+            # Stop active controllers immediately before a live op (e.g. torque.on) so old motion cannot keep running.
+            self._begin_stop(sorted(active_resources), now)
+            self._dispatch_stops()
         outcome = self._backend.manage(operation.kind, request.parameters)
         if isinstance(outcome, Future):
-            self._transition_in_progress = _Management(operation, outcome, now + 60.0)
+            self._transition_in_progress = _Management(operation, outcome, now + 60.0, scope=scope)
         else:
-            self._complete_transition(operation, now, outcome, reset_resources=True)
+            self._complete_transition(
+                operation, now, outcome, reset_resources=True, rotate_context=(scope == "context_reset")
+            )
 
     def _complete_transition(
-        self, operation: Operation, now: float, outcome: dict[str, Any], *, reset_resources: bool
+        self,
+        operation: Operation,
+        now: float,
+        outcome: dict[str, Any],
+        *,
+        reset_resources: bool,
+        rotate_context: bool = True,
     ) -> None:
         self._facts = self._backend.describe()
         if reset_resources:
@@ -2293,8 +2407,9 @@ class Runtime:
                 status.fault, status.retained = (None if measured else "feedback_invalid"), None
                 resource.deadline = resource.commanded_at = None
             self._set_holding(r for r in self._resources.values() if r.status.condition == "ready")
-        self._change_context(operation.kind, now)
-        operation.new_context_id = self.context_id
+        if rotate_context:
+            self._change_context(operation.kind, now)
+            operation.new_context_id = self.context_id
         self._finish_operation(operation, now, None, None, outcome)
 
     def _progress_operations(self, now: float) -> None:
@@ -2315,7 +2430,8 @@ class Runtime:
                 self._change_context("recovered", now)
                 operation.new_context_id = self.context_id
             detail = f"no measured standstill on {', '.join(unconfirmed)} before the deadline" if unconfirmed else None
-            self._finish_operation(operation, now, reason, detail)
+            outcome = {"recovered": sorted(set(awaited) - set(unconfirmed))} if operation.kind == "recover" else None
+            self._finish_operation(operation, now, reason, detail, outcome)
 
     def _finish_operation(
         self,
@@ -2326,6 +2442,7 @@ class Runtime:
         outcome: dict[str, Any] | None = None,
     ) -> None:
         operation.state = "failed" if reason else "succeeded"
+        self._state_changed.notify_all()
         operation.reason, operation.detail = reason, detail
         operation.outcome = outcome if outcome is not None else operation.outcome
         operation.resources = {rid: r.status.condition for rid, r in self._resources.items()}

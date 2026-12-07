@@ -1,0 +1,20 @@
+[project]
+name = "homunculus-lite6"
+version = "0.1.0"
+description = "UFACTORY Lite 6 embodiment plugin for homunculus (xArm SDK hardware backend + calibrated MuJoCo rig)."
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = ["xarm-python-sdk>=1.18"]
+
+[project.entry-points."homunculus.backends"]
+lite6_real = "homunculus_lite6.backend:robots"
+
+[project.entry-points."homunculus.rigs"]
+lite6 = "homunculus_lite6.rigs.lite6"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/homunculus_lite6"]

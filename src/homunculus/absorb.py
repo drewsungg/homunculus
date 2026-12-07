@@ -1,0 +1,401 @@
+"""Embodiment plugin lifecycle: `homunculus absorb` and `homunculus shed`.
+
+Embodiment plugins are standard Python distributions that declare entry points in
+`homunculus.backends` and/or `homunculus.rigs`. Official embodiments live under `packages/`
+in this workspace and are downloaded into an ABI-keyed overlay environment at
+`$HOMUNCULUS_HOME/plugins/py<major>.<minor>/` so core `homunculus` stays lightweight and
+vendor-free across `uv tool install`, `uv run`, and `pip install`.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.metadata
+import os
+import shutil
+import site
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .runtime import StartupError
+
+BACKEND_ENTRY_POINTS = "homunculus.backends"
+RIG_ENTRY_POINTS = "homunculus.rigs"
+_CATALOG_PATH = Path(__file__).parent / "catalog.toml"
+
+
+@dataclass(frozen=True)
+class BodyEntry:
+    """One official embodiment declared in `catalog.toml`."""
+
+    name: str
+    package: str
+    subdirectory: str
+    description: str
+    aliases: tuple[str, ...] = ()
+    backends: tuple[str, ...] = ()
+    rigs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Catalog:
+    repo: str
+    ref: str
+    bodies: dict[str, BodyEntry]
+
+
+@dataclass(frozen=True)
+class BodyStatus:
+    name: str
+    package: str
+    absorbed: bool
+    source: str  # "catalog" | "external"
+    backends: list[str]
+    rigs: list[str]
+    description: str
+
+
+@dataclass(frozen=True)
+class AbsorbResult:
+    name: str
+    package: str
+    source: str
+    editable: bool
+    overlay: str
+    backends: list[str]
+    rigs: list[str]
+    sim_checks: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ShedResult:
+    name: str
+    package: str
+    overlay: str
+
+
+def home_dir(home: Path | None = None) -> Path:
+    if home is not None:
+        return home.expanduser().resolve()
+    env = os.environ.get("HOMUNCULUS_HOME")
+    return Path(env).expanduser().resolve() if env else (Path.home() / ".homunculus").resolve()
+
+
+def overlay_dir(home: Path | None = None) -> Path:
+    return home_dir(home) / "plugins" / f"py{sys.version_info.major}.{sys.version_info.minor}"
+
+
+def overlay_python(overlay: Path) -> Path:
+    if sys.platform == "win32":
+        return overlay / "Scripts" / "python.exe"
+    return overlay / "bin" / "python"
+
+
+def overlay_site_packages(overlay: Path) -> Path:
+    if sys.platform == "win32":
+        return overlay / "Lib" / "site-packages"
+    return overlay / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+
+
+def activate_plugins(home: Path | None = None) -> Path | None:
+    """Make absorbed plugins in `$HOMUNCULUS_HOME/plugins/py<X.Y>` visible to imports and entry_points()."""
+    sp = overlay_site_packages(overlay_dir(home))
+    if not sp.is_dir():
+        return None
+    sp_str = str(sp)
+    if sp_str not in sys.path:
+        site.addsitedir(sp_str)
+        importlib.invalidate_caches()
+    return sp
+
+
+def load_catalog() -> Catalog:
+    raw = tomllib.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
+    bodies: dict[str, BodyEntry] = {}
+    for name, cfg in raw.get("bodies", {}).items():
+        bodies[name] = BodyEntry(
+            name=name,
+            package=str(cfg["package"]),
+            subdirectory=str(cfg["subdirectory"]),
+            description=str(cfg.get("description", "")),
+            aliases=tuple(str(a) for a in cfg.get("aliases", ())),
+            backends=tuple(str(b) for b in cfg.get("backends", ())),
+            rigs=tuple(str(r) for r in cfg.get("rigs", ())),
+        )
+    return Catalog(repo=str(raw["repo"]), ref=str(raw.get("ref", "main")), bodies=bodies)
+
+
+def _norm(value: str) -> str:
+    return value.strip().lower().replace("_", "-")
+
+
+def find_catalog_entry(name: str, cat: Catalog | None = None) -> BodyEntry | None:
+    cat = cat or load_catalog()
+    key = _norm(name)
+    for entry in cat.bodies.values():
+        if _norm(entry.name) == key or _norm(entry.package) == key:
+            return entry
+        if any(_norm(alias) == key for alias in entry.aliases):
+            return entry
+    return None
+
+
+def hint_for_backend(backend: str) -> str | None:
+    cat = load_catalog()
+    key = backend.strip().lower()
+    for entry in cat.bodies.values():
+        if any(b.lower() == key for b in entry.backends):
+            return f"run: homunculus absorb {entry.name}"
+    return None
+
+
+def hint_for_rig(rig: str) -> str | None:
+    cat = load_catalog()
+    key = rig.strip().lower()
+    for entry in cat.bodies.values():
+        if any(r.lower() == key for r in entry.rigs):
+            return f"run: homunculus absorb {entry.name}"
+    return None
+
+
+def _local_workspace_root() -> Path | None:
+    """Return the local git workspace root if homunculus is running from a checkout containing `packages/`."""
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "pyproject.toml").is_file() and (candidate / "packages").is_dir():
+        return candidate
+    return None
+
+
+def _is_direct_source(target: str) -> bool:
+    if target.startswith(("git+", "http://", "https://", "file://", ".", "/", "~")):
+        return True
+    return Path(target).expanduser().exists()
+
+
+def _discovered_by_dist(home: Path | None = None) -> dict[str, tuple[list[str], list[str]]]:
+    """Return `{normalized_dist_name: (backends, rigs)}` across all active environments."""
+    activate_plugins(home)
+    by_dist: dict[str, tuple[list[str], list[str]]] = {}
+    for group, idx in ((BACKEND_ENTRY_POINTS, 0), (RIG_ENTRY_POINTS, 1)):
+        for ep in importlib.metadata.entry_points(group=group):
+            dist_name = _norm(ep.dist.name) if ep.dist is not None else "__unknown__"
+            backends, rigs = by_dist.setdefault(dist_name, ([], []))
+            bucket = backends if idx == 0 else rigs
+            if ep.name not in bucket:
+                bucket.append(ep.name)
+    for backends, rigs in by_dist.values():
+        backends.sort()
+        rigs.sort()
+    return by_dist
+
+
+def _overlay_dists(home: Path | None = None) -> dict[str, str]:
+    """Return `{normalized_dist_name: original_dist_name}` installed specifically in the plugin overlay."""
+    sp = overlay_site_packages(overlay_dir(home))
+    if not sp.is_dir():
+        return {}
+    found: dict[str, str] = {}
+    for dist in importlib.metadata.distributions(path=[str(sp)]):
+        name = dist.metadata.get("Name")
+        if name:
+            found[_norm(name)] = name
+    return found
+
+
+def list_bodies(home: Path | None = None) -> list[BodyStatus]:
+    cat = load_catalog()
+    by_dist = _discovered_by_dist(home)
+    overlay = _overlay_dists(home)
+    seen: set[str] = set()
+    statuses: list[BodyStatus] = []
+    for entry in cat.bodies.values():
+        key = _norm(entry.package)
+        seen.add(key)
+        installed_backends, installed_rigs = by_dist.get(key, ([], []))
+        absorbed = key in overlay or bool(installed_backends or installed_rigs)
+        statuses.append(
+            BodyStatus(
+                name=entry.name,
+                package=entry.package,
+                absorbed=absorbed,
+                source="catalog",
+                backends=installed_backends or list(entry.backends),
+                rigs=installed_rigs or list(entry.rigs),
+                description=entry.description,
+            )
+        )
+    for dist_key, (backends, rigs) in sorted(by_dist.items()):
+        if dist_key in seen or dist_key == "__unknown__":
+            continue
+        pkg = overlay.get(dist_key, dist_key)
+        statuses.append(
+            BodyStatus(
+                name=pkg,
+                package=pkg,
+                absorbed=True,
+                source="external",
+                backends=backends,
+                rigs=rigs,
+                description="External absorbed embodiment plugin",
+            )
+        )
+    return statuses
+
+
+def _run_installer(cmd: list[str]) -> None:
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        tail = "\n".join(detail.splitlines()[-12:]) if detail else f"exit status {proc.returncode}"
+        raise StartupError(f"plugin command failed (`{' '.join(cmd)}`):\n{tail}")
+
+
+def _ensure_overlay(overlay: Path) -> Path:
+    py = overlay_python(overlay)
+    if py.is_file():
+        return py
+    overlay.parent.mkdir(parents=True, exist_ok=True)
+    uv = shutil.which("uv")
+    if uv:
+        _run_installer([uv, "venv", "--python", sys.executable, "--no-project", str(overlay)])
+        return py
+    _run_installer([sys.executable, "-m", "venv", str(overlay)])
+    return py
+
+
+def _install_into_overlay(overlay: Path, spec: str, *, editable: bool) -> None:
+    py = _ensure_overlay(overlay)
+    uv = shutil.which("uv")
+    if uv:
+        cmd = [uv, "pip", "install", "--python", str(py)]
+        if editable:
+            cmd.extend(["-e", spec])
+        else:
+            cmd.append(spec)
+        _run_installer(cmd)
+        return
+    cmd = [str(py), "-m", "pip", "install"]
+    if editable:
+        cmd.extend(["-e", spec])
+    else:
+        cmd.append(spec)
+    _run_installer(cmd)
+
+
+def _uninstall_from_overlay(overlay: Path, package: str) -> None:
+    py = overlay_python(overlay)
+    if not py.is_file():
+        raise StartupError(f"{package!r} is not installed in the plugin overlay ({overlay})")
+    uv = shutil.which("uv")
+    if uv:
+        _run_installer([uv, "pip", "uninstall", "--python", str(py), package])
+        return
+    _run_installer([str(py), "-m", "pip", "uninstall", "-y", package])
+
+
+def absorb(
+    target: str,
+    *,
+    sim: bool = False,
+    source: str | None = None,
+    home: Path | None = None,
+) -> AbsorbResult:
+    """Download/install an embodiment plugin into `$HOMUNCULUS_HOME/plugins/py<X.Y>` and activate it."""
+    cat = load_catalog()
+    entry = find_catalog_entry(target, cat)
+    editable = False
+    if source is not None:
+        install_spec = source
+        local = Path(source).expanduser()
+        if local.is_dir() and (local / "pyproject.toml").is_file():
+            install_spec = str(local.resolve())
+            editable = True
+    elif entry is not None:
+        workspace = _local_workspace_root()
+        local_pkg = (workspace / entry.subdirectory) if workspace is not None else None
+        if local_pkg is not None and (local_pkg / "pyproject.toml").is_file():
+            install_spec = str(local_pkg)
+            editable = True
+        else:
+            install_spec = f"{entry.package} @ git+{cat.repo}@{cat.ref}#subdirectory={entry.subdirectory}"
+    elif _is_direct_source(target):
+        local = Path(target).expanduser()
+        if local.is_dir() and (local / "pyproject.toml").is_file():
+            install_spec = str(local.resolve())
+            editable = True
+        else:
+            install_spec = target
+    else:
+        known = ", ".join(sorted(cat.bodies))
+        raise StartupError(
+            f"unknown embodiment {target!r}; known bodies: {known}. "
+            "Pass a local path (./my-arm) or git+https://... URL for an external plugin."
+        )
+
+    overlay = overlay_dir(home)
+    before = set(_overlay_dists(home))
+    _install_into_overlay(overlay, install_spec, editable=editable)
+    importlib.invalidate_caches()
+    activate_plugins(home)
+    importlib.invalidate_caches()
+
+    after_overlay = _overlay_dists(home)
+    by_dist = _discovered_by_dist(home)
+
+    if entry is not None:
+        dist_key = _norm(entry.package)
+        pkg_name = after_overlay.get(dist_key, entry.package)
+        body_name = entry.name
+        backends, rigs = by_dist.get(dist_key, (list(entry.backends), list(entry.rigs)))
+    else:
+        added = [k for k in after_overlay if k not in before and k in by_dist]
+        dist_key = added[0] if added else next((k for k in after_overlay if k in by_dist), "")
+        pkg_name = after_overlay.get(dist_key, target)
+        body_name = pkg_name
+        backends, rigs = by_dist.get(dist_key, ([], []))
+
+    sim_checks: dict[str, list[dict[str, Any]]] = {}
+    if sim and rigs:
+        from . import rigs as rigs_mod
+
+        try:
+            from .backends.mujoco import check as check_rig
+        except ImportError as error:
+            raise StartupError(f"cannot run --sim rig check: {error}\n{rigs_mod.NEEDS_MUJOCO}") from None
+        images = home_dir(home) / "images"
+        for rig_name in rigs:
+            steps = check_rig(rigs_mod.find(rig_name), images)
+            sim_checks[rig_name] = [
+                {"name": s.name, "passed": s.passed, "detail": s.detail} for s in steps
+            ]
+
+    return AbsorbResult(
+        name=body_name,
+        package=pkg_name,
+        source=install_spec,
+        editable=editable,
+        overlay=str(overlay),
+        backends=backends,
+        rigs=rigs,
+        sim_checks=sim_checks,
+    )
+
+
+def shed(target: str, *, home: Path | None = None) -> ShedResult:
+    """Remove a previously absorbed embodiment plugin from the overlay environment."""
+    cat = load_catalog()
+    entry = find_catalog_entry(target, cat)
+    package = entry.package if entry is not None else target
+    body_name = entry.name if entry is not None else target
+    overlay = overlay_dir(home)
+    installed = _overlay_dists(home)
+    if _norm(package) not in installed:
+        raise StartupError(f"embodiment {body_name!r} ({package}) is not absorbed in {overlay}")
+    exact_pkg = installed[_norm(package)]
+    _uninstall_from_overlay(overlay, exact_pkg)
+    importlib.invalidate_caches()
+    return ShedResult(name=body_name, package=exact_pkg, overlay=str(overlay))

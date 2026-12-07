@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -46,6 +47,7 @@ from .models import (
     StreamSpec,
     StreamUpdate,
     StreamUpdateResult,
+    TickBatch,
     ValidateRequest,
     Validation,
     VideoLink,
@@ -254,8 +256,7 @@ class TargetStore:
             raise _another_program(response) from None
         added = []
         for robot_id in robot_ids:
-            # "fake-arm" is addressed as "fake:arm": the prefix says what kind of robot it is.
-            name = robot_id.replace("-", ":", 1)
+            name = robot_id
             target = Target(
                 name=name,
                 url=url,
@@ -350,6 +351,9 @@ class RobotClient:
 
     def observation(self, observation_id: str) -> Observation:
         return self._call("GET", f"/observations/{observation_id}", Observation)
+
+    def ticks(self, after: int = 0, limit: int = 2000) -> TickBatch:
+        return self._call("GET", "/ticks", TickBatch, params={"after": after, "limit": limit})
 
     def image(self, handle: str) -> bytes:
         return self._send("GET", f"/images/{handle}").content
@@ -539,6 +543,53 @@ class RobotClient:
                     ),
                 )
             time.sleep(0.05)
+
+    @contextmanager
+    def watch_goal(self, goal_id: str, after: int = 0) -> Iterator[threading.Event]:
+        """Signal an Event as soon as `/events` reports `goal_id` in a terminal state (or if the stream ends)."""
+        terminal_events = frozenset(f"goal.{state}" for state in TERMINAL_GOAL_STATES)
+        done = threading.Event()
+        stop = threading.Event()
+        url = f"{self._base}/events"
+        headers = self._headers()
+
+        def reader() -> None:
+            cursor = after
+            try:
+                with httpx.Client(timeout=httpx.Timeout(10.0, read=0.5), trust_env=False) as http:
+                    while not stop.is_set():
+                        try:
+                            with http.stream(
+                                "GET", url, params={"after": cursor, "follow": True}, headers=headers
+                            ) as response:
+                                if not response.is_success:
+                                    return
+                                for line in response.iter_lines():
+                                    if stop.is_set():
+                                        return
+                                    if not line.startswith("data:"):
+                                        continue
+                                    try:
+                                        event = Event.model_validate_json(line[5:])
+                                    except ValidationError:
+                                        continue
+                                    cursor = event.sequence
+                                    if event.type in terminal_events and event.data.get("goal_id") == goal_id:
+                                        return
+                        except httpx.ReadTimeout:
+                            continue
+            except httpx.HTTPError, OSError:
+                return
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=reader, name=f"goal-watch:{goal_id}")
+        thread.start()
+        try:
+            yield done
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
 
     # -- target streams ---------------------------------------------------
 

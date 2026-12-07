@@ -1,0 +1,21 @@
+# Official internal embodiment plugins living in this repository's `packages/` workspace.
+# Installed on demand via `homunculus absorb <name>` into `$HOMUNCULUS_HOME/plugins/py<X.Y>/`.
+
+repo = "https://github.com/kyle-compute/homunculus.git"
+ref = "main"
+
+[bodies.so101]
+package = "homunculus-so101"
+subdirectory = "packages/homunculus-so101"
+aliases = ["so-101", "so101_real", "so101-real"]
+backends = ["so101_real"]
+rigs = ["so101"]
+description = "LeRobot SO-101 5-DOF arm (Feetech STS3215 serial + wrist camera + MuJoCo rig)"
+
+[bodies.lite6]
+package = "homunculus-lite6"
+subdirectory = "packages/homunculus-lite6"
+aliases = ["lite-6", "ufactory-lite6", "lite6_real", "lite6-real"]
+backends = ["lite6_real"]
+rigs = ["lite6"]
+description = "UFACTORY Lite 6 6-DOF arm (xArm SDK + Gripper Lite + wrist camera + calibrated MuJoCo rig)"
