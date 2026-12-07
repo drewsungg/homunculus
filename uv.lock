@@ -2,6 +2,13 @@ version = 1
 revision = 3
 requires-python = ">=3.15"
 
+[manifest]
+members = [
+    "homunculus",
+    "homunculus-lite6",
+    "homunculus-so101",
+]
+
 [[package]]
 name = "annotated-doc"
 version = "0.0.6"
@@ -145,6 +152,22 @@ dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.17" },
 ]
+
+[[package]]
+name = "homunculus-lite6"
+version = "0.1.0"
+source = { editable = "packages/homunculus-lite6" }
+dependencies = [
+    { name = "xarm-python-sdk" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "xarm-python-sdk", specifier = ">=1.18" }]
+
+[[package]]
+name = "homunculus-so101"
+version = "0.1.0"
+source = { editable = "packages/homunculus-so101" }
 
 [[package]]
 name = "httpcore"
@@ -567,4 +590,13 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/f9/53/8f37a3943517bba77fc86f7c4162c455018c5b6d760c5e9c9a11de9e37f7/websockets-17.4-cp315-cp315t-win_amd64.whl", hash = "sha256:6e6558efbb256b532c9f06a21ba42bcac729718e365c505819f181f25e5c0eca", size = 219195, upload-time = "2026-10-30T15:10:12.336Z" },
     { url = "https://files.pythonhosted.org/packages/69/35/cf33cba7248fcd80cfe5911ffe67aa2637f50c2bfaada123b1e9d2aeca90/websockets-17.4-cp315-cp315t-win_arm64.whl", hash = "sha256:fcac44d917672ad6257ad64b80b5168306f168a78cab5c0612e4c699caed18cf", size = 219117, upload-time = "2026-10-30T15:10:13.771Z" },
     { url = "https://files.pythonhosted.org/packages/eb/27/9db924cb0dbf22eade78d98fbae77790f9bf6bc729e6ab29aef9d68e4156/websockets-17.4-py3-none-any.whl", hash = "sha256:c6bd2c9781915592b209160d0f017d4c7c82ad53075e6b0c24d2a89299e7f9e9", size = 212900, upload-time = "2026-10-30T15:10:34.482Z" },
+]
+
+[[package]]
+name = "xarm-python-sdk"
+version = "1.18.12"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/fe/1e/6add0a86e767d932649f74eb33dbda942a86a12b06239c9435522ab1c547/xarm_python_sdk-1.18.12.tar.gz", hash = "sha256:c845c6bf53e5810149eb19548a5d0f3b1d575d1a523d5bd09ec52430bead613d", size = 235063, upload-time = "2026-12-04T06:58:02.655Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7b/0c/ece18aaf670427e606112d9775d120ebfbfa46d717cdccfe039b1aaeb79c/xarm_python_sdk-1.18.12-py3-none-any.whl", hash = "sha256:ac656adba70bbb6bf1c28099003197a04c3ddb30fd5999721d1390a4fda5f51c", size = 193702, upload-time = "2026-12-04T06:58:01.699Z" },
 ]

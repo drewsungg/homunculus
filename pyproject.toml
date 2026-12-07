@@ -36,8 +36,12 @@ path = "src/homunculus/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/homunculus"]
 
+[tool.uv.workspace]
+members = ["packages/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 # Python warns when a file, a socket or a database is thrown away without being closed. Here every warning
 # fails the tests, so nothing they open, in the tests or in the code under test, is left open.
 filterwarnings = ["error"]

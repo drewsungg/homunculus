@@ -67,16 +67,17 @@ def folder(tmp_path, rig: str = RIG, model: str = MODEL):
 
 
 def test_every_shipped_rig_is_listed_by_its_folder_and_reads_as_a_rig():
-    assert rigs.names() == ["panda", "so101", "ur5e"]
-    for name in rigs.names():
+    assert rigs.shipped_names() == ["panda", "ur5e"]
+    assert set(rigs.shipped_names()).issubset(rigs.names())
+    for name in rigs.shipped_names():
         rig = rigs.load(rigs.find(name))
         assert (rigs.find(name) / rig.model).is_file()
         assert rig.menagerie  # none of them carries its robot's files
 
 
 def test_a_command_names_a_shipped_rig_in_any_case_and_a_rig_of_your_own_by_its_path(tmp_path, monkeypatch):
-    assert rigs.find("SO101") == rigs.find("so101") == rigs.SHIPPED / "so101"
-    with pytest.raises(StartupError, match="no rig named 'so100'; homunculus ships panda, so101, ur5e"):
+    assert rigs.find("PANDA") == rigs.find("panda") == rigs.SHIPPED / "panda"
+    with pytest.raises(StartupError, match="no rig named 'so100'"):
         rigs.find("so100")
 
     mine = folder(tmp_path)
@@ -141,16 +142,16 @@ def test_a_rigs_revision_names_its_files_and_not_where_they_are(tmp_path):
         with backend:
             return backend.describe().revisions
 
-    shipped = revisions("so101")
-    assert shipped["menagerie"].startswith("robotstudio_so101@") and len(shipped["model_sha256"]) == 12
-    assert revisions("so101") == shipped  # and not a new one each time it loads
+    shipped = revisions("panda")
+    assert shipped["menagerie"].startswith("franka_emika_panda@") and len(shipped["model_sha256"]) == 12
+    assert revisions("panda") == shipped  # and not a new one each time it loads
 
-    copy = shutil.copytree(rigs.find("so101"), tmp_path / "elsewhere")
+    copy = shutil.copytree(rigs.find("panda"), tmp_path / "elsewhere")
     (copy / ".DS_Store").write_bytes(b"what macOS leaves in a folder")
     assert revisions(copy) == shipped
 
-    with next(copy.glob("objects/*/model_collision_0.obj")).open("a") as mesh:
-        mesh.write("# edited\n")
+    with (copy / rigs.load(copy).model).open("a") as model_file:
+        model_file.write("<!-- edited -->\n")
     edited = revisions(copy)
     assert edited["model_sha256"] != shipped["model_sha256"] and edited["menagerie"] == shipped["menagerie"]
 
@@ -199,7 +200,7 @@ def test_the_check_fails_a_rig_that_is_wired_correctly_but_does_not_work(tmp_pat
     assert says in failed[0].detail
 
 
-@pytest.mark.parametrize("name", rigs.names())
+@pytest.mark.parametrize("name", rigs.shipped_names())
 def test_every_shipped_rig_passes_the_check(tmp_path, name):
     pytest.importorskip("mujoco")
     pytest.importorskip("PIL")
@@ -236,12 +237,13 @@ def test_rigs_lists_the_shipped_rigs_without_mujoco(capsys):
     assert cli_main(["--json", "rigs"]) == 0
     listed = json.loads(capsys.readouterr().out)["rigs"]
     assert [rig["name"] for rig in listed] == rigs.names()
-    assert listed[1]["menagerie"] == "robotstudio_so101" and listed[1]["cameras"] == ["wrist_cam"]
+    panda = next(rig for rig in listed if rig["name"] == "panda")
+    assert panda["menagerie"] == "franka_emika_panda" and panda["source"] == "demo"
 
 
 @pytest.mark.parametrize(
     "arguments",
-    [["so101", "--backend", "fake"], ["so101", "--backend-arg", "rig=panda"]],
+    [["panda", "--backend", "fake"], ["panda", "--backend-arg", "rig=ur5e"]],
 )
 def test_a_rig_given_with_another_backend_or_a_second_rig_is_a_usage_error(arguments, capsys):
     assert cli_main(["serve", *arguments]) == 2

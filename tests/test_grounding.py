@@ -136,7 +136,6 @@ def test_uncalibrated_camera_refuses_project_and_unproject_in_api_and_cli(
 @pytest.mark.parametrize(
     ("rig_name", "tool_frame", "camera_name"),
     [
-        ("so101", "gripperframe", "wrist_cam"),
         ("panda", "hand", "wrist"),
         ("ur5e", "attachment_site", "realsense"),
     ],
@@ -181,19 +180,19 @@ def test_model_kinematics_matches_mujoco_poses_within_1e6_and_roundtrips_project
         assert pt_plane == pytest.approx(pt, abs=1e-6)
 
 
-def test_so101_mujoco_projects_desk_objects_and_executes_cartesian_delta_pose_and_check(
+def test_panda_mujoco_grounds_frames_executes_cartesian_delta_pose_and_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
     with (
-        Journal(tmp_path / "so101.sqlite", "boot-so101") as journal,
-        MujocoBackend(SystemClock(), rigs.find("so101"), smooth=True) as backend,
+        Journal(tmp_path / "panda.sqlite", "boot-panda") as journal,
+        MujocoBackend(SystemClock(), rigs.find("panda"), smooth=True) as backend,
     ):
-        runtime = Runtime("so101", backend, journal, boot_id="boot-so101")
+        runtime = Runtime("panda", backend, journal, boot_id="boot-panda")
         service = Service(
-            {"so101": runtime},
+            {"panda": runtime},
             {"client-token": CLIENT, "operator-token": OPERATOR},
-            "boot-so101",
+            "boot-panda",
             ServiceLimits(),
         )
         with serving(service) as url:
@@ -204,20 +203,18 @@ def test_so101_mujoco_projects_desk_objects_and_executes_cartesian_delta_pose_an
             # describe() derives live frames from Observation.transforms.
             assert cli_main(["--json", "describe"]) == 0
             desc = json.loads(capsys.readouterr().out)
-            assert "gripperframe" in desc["frames"]
-            assert "wrist_cam" in desc["frames"]
+            assert "hand" in desc["frames"]
+            assert "wrist" in desc["frames"]
 
-            # ground pose works in both world and base frames.
-            assert cli_main(["--json", "ground", "pose", "gripperframe", "--in", "world"]) == 0
+            # ground pose works in both world and base (link0) frames.
+            assert cli_main(["--json", "ground", "pose", "hand", "--in", "world"]) == 0
             before_pose = json.loads(capsys.readouterr().out)["pose"]
-            assert cli_main(["--json", "ground", "pose", "gripperframe", "--in", "base"]) == 0
+            assert cli_main(["--json", "ground", "pose", "hand", "--in", "link0"]) == 0
             assert json.loads(capsys.readouterr().out)["calibration"] == "sim_exact"
 
-            # Open session and lift gripperframe by +3 cm in world Z via goal pose --delta!
+            # Open session and lift hand by +3 cm in world Z via goal pose --delta!
             assert cli_main(["session", "open"]) == 0
             capsys.readouterr()
-            assert cli_main(["--json", "observe"]) == 0
-            gripper_before = json.loads(capsys.readouterr().out)["samples"]["arm"]["values"]["positions"]["gripper"]
 
             rc = cli_main(
                 [
@@ -239,17 +236,12 @@ def test_so101_mujoco_projects_desk_objects_and_executes_cartesian_delta_pose_an
             pose_goal = json.loads(capsys.readouterr().out)
             assert pose_goal["state"] == "succeeded"
 
-            assert cli_main(["--json", "ground", "pose", "gripperframe", "--in", "world"]) == 0
+            assert cli_main(["--json", "ground", "pose", "hand", "--in", "world"]) == 0
             after_pose = json.loads(capsys.readouterr().out)["pose"]
             assert after_pose["position_m"][2] - before_pose["position_m"][2] == pytest.approx(0.03, abs=0.025)
 
-            # Gripper joint stayed untouched during Cartesian arm move!
-            assert cli_main(["--json", "observe"]) == 0
-            gripper_after = json.loads(capsys.readouterr().out)["samples"]["arm"]["values"]["positions"]["gripper"]
-            assert abs(gripper_after - gripper_before) < 0.03
-
             # Dry-run goal pose --delta in a non-world frame with --orientation rotates BOTH delta and orientation.
-            assert cli_main(["--json", "ground", "pose", "gripperframe", "--in", "world"]) == 0
+            assert cli_main(["--json", "ground", "pose", "hand", "--in", "world"]) == 0
             tool_tf = json.loads(capsys.readouterr().out)["pose"]
             q_local = [0.0, 0.0, 0.70710678, 0.70710678]
             rc = cli_main(

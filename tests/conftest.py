@@ -9,8 +9,11 @@ from contextlib import contextmanager
 
 import uvicorn
 
+from homunculus.absorb import activate_plugins
 from homunculus.runtime import Principal
 from homunculus.server import Service, create_app
+
+activate_plugins()
 
 CLIENT = Principal("client")
 OPERATOR = Principal("operator", operator=True)

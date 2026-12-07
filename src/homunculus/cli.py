@@ -34,6 +34,7 @@ import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from . import __version__, journal, rigs
+from . import absorb as absorb_mod
 from .check import check_robot
 from .client import STOP_WITHOUT_SESSION, ClientError, RequestInterrupted, RobotClient, TargetStore, WaitTimeout
 from .grasp import GripperGraspGoal
@@ -1244,16 +1245,75 @@ def connect(args: argparse.Namespace) -> int:
 
 
 def list_rigs(args: argparse.Namespace) -> int:
-    shipped = {name: rigs.load(rigs.SHIPPED / name) for name in rigs.names()}
-    rows = [(name, rig.menagerie or "in the rig's folder", rig.description) for name, rig in shipped.items()]
+    found = rigs.catalog()
+    loaded = {name: (rigs.load(folder), source) for name, (folder, source) in sorted(found.items())}
+    rows = [
+        (name, source, rig.menagerie or "in the rig's folder", rig.description)
+        for name, (rig, source) in loaded.items()
+    ]
     text = (
-        _columns([("RIG", "ROBOT", ""), *rows], indent=0)
+        _columns([("RIG", "SOURCE", "ROBOT", ""), *rows], indent=0)
         + "\n\nA robot named in the ROBOT column is downloaded from MuJoCo Menagerie on first use.\n"
+        "absorb an embodiment plugin:       homunculus absorb BODY\n"
         "check one and download its robot:  homunculus install RIG\n"
         "start one:                         homunculus demo start RIG\n"
         "a rig folder of your own is named by its path, such as ./my-arm"
     )
-    _emit(args, {"rigs": [{"name": name, **rig.model_dump()} for name, rig in shipped.items()]}, text)
+    _emit(
+        args,
+        {"rigs": [{"name": name, "source": source, **rig.model_dump()} for name, (rig, source) in loaded.items()]},
+        text,
+    )
+    return OK
+
+
+def absorb_cmd(args: argparse.Namespace) -> int:
+    if not args.body:
+        statuses = absorb_mod.list_bodies()
+        rows = [
+            (
+                s.name,
+                "absorbed" if s.absorbed else "available",
+                ", ".join(s.backends) or "-",
+                ", ".join(s.rigs) or "-",
+                s.description,
+            )
+            for s in statuses
+        ]
+        text = (
+            _columns([("BODY", "STATUS", "BACKENDS", "RIGS", ""), *rows], indent=0)
+            + "\n\nabsorb a body:       homunculus absorb BODY [--sim]\n"
+            "absorb local/git:    homunculus absorb ./my-arm\n"
+            "remove a body:       homunculus shed BODY"
+        )
+        _emit(args, {"bodies": [dataclasses.asdict(s) for s in statuses]}, text)
+        return OK
+    result = absorb_mod.absorb(args.body, sim=args.sim, source=args.source)
+    lines = [
+        f"absorbed {result.name} ({result.package})",
+        f"  source:   {result.source}" + (" (editable)" if result.editable else ""),
+        f"  overlay:  {result.overlay}",
+        f"  backends: {', '.join(result.backends) or 'none'}",
+        f"  rigs:     {', '.join(result.rigs) or 'none'}",
+    ]
+    for rig_name, steps in result.sim_checks.items():
+        lines.append(f"  sim check ({rig_name}):")
+        lines.extend(
+            f"    {'ok' if step['passed'] else 'FAILED'}  {step['name']}  {step['detail']}" for step in steps
+        )
+    if result.backends:
+        lines.append(f"ready: homunculus service start --backend {result.backends[0]}")
+    if result.rigs:
+        lines.append(f"sim:   homunculus demo start {result.rigs[0]}")
+    _emit(args, dataclasses.asdict(result), "\n".join(lines))
+    all_passed = all(step["passed"] for steps in result.sim_checks.values() for step in steps)
+    return OK if all_passed else FAILED
+
+
+def shed_cmd(args: argparse.Namespace) -> int:
+    result = absorb_mod.shed(args.body)
+    text = f"shed {result.name} ({result.package}) from {result.overlay}"
+    _emit(args, dataclasses.asdict(result), text)
     return OK
 
 
@@ -1824,7 +1884,18 @@ def _parser() -> argparse.ArgumentParser:
         help="how much the service logs to standard error (default: warning)",
     )
 
-    command(commands, "rigs", list_rigs, "List the robot bodies that ship with homunculus.")
+    command(commands, "rigs", list_rigs, "List built-in demo rigs and absorbed embodiment rigs.")
+    leaf = command(commands, "absorb", absorb_cmd, "List or install embodiment plugins (backends + rigs).")
+    leaf.add_argument(
+        "body",
+        nargs="?",
+        metavar="BODY",
+        help="embodiment name (e.g. so-101, lite6), local plugin path, or git+ URL; omit to list catalog",
+    )
+    leaf.add_argument("--sim", action="store_true", help="also download MuJoCo Menagerie assets and verify the rig")
+    leaf.add_argument("--source", metavar="SPEC", help="override package source (path, wheel, or git+ URL)")
+    leaf = command(commands, "shed", shed_cmd, "Remove an absorbed embodiment plugin from the local overlay.")
+    leaf.add_argument("body", metavar="BODY", help="embodiment name or distribution name to remove")
     leaf = command(commands, "install", install, "Download a rig's robot and check that the rig works here.")
     leaf.epilog = (
         "The check loads the rig, then asks it to hold its start pose, to move each arm joint to a goal and "
@@ -2149,7 +2220,20 @@ def _parser() -> argparse.ArgumentParser:
     command(commands, "version", version, "Print the version.")
 
     sections = {
-        "Get started": ["demo", "service", "rigs", "install", "check", "targets", "use", "connect", "forget", "serve"],
+        "Get started": [
+            "demo",
+            "service",
+            "absorb",
+            "shed",
+            "rigs",
+            "install",
+            "check",
+            "targets",
+            "use",
+            "connect",
+            "forget",
+            "serve",
+        ],
         "Read the robot": ["describe", "observe", "ground", "record", "diff", "video", "events"],
         "Move it": ["session", "goal", "stream"],
         "Stop and recover": ["stop", "manage", "operation"],
@@ -2189,6 +2273,7 @@ def _hint(args: argparse.Namespace, error: RobotError) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    absorb_mod.activate_plugins()
     arguments = sys.argv[1:] if argv is None else argv
     out = sys.stdout  # None when the command starts with standard output closed; print() then writes nothing
     if isinstance(out, io.TextIOWrapper):

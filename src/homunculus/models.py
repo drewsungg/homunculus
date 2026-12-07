@@ -128,6 +128,7 @@ class JointTrajectoryGoal(Model):
     target: str
     joints: list[str] = Field(min_length=1)
     points: list[TrajectoryPoint] = Field(min_length=1)
+    blend_radius_rad: float | None = Field(default=None, gt=0)
     # A client may tighten these; omitted values resolve to the binding's.
     path_tolerance: float | None = Field(default=None, gt=0)
     goal_tolerance: float | None = Field(default=None, gt=0)
@@ -155,6 +156,13 @@ class GripperWidthGoal(Model):
     after: Literal["hold"] = "hold"
 
 
+class ToolPoseDelta(Model):
+    """Translation and rotation about the fixed axes named by the tool goal's frame_id."""
+
+    position_m: list[float] = Field(default=[0.0, 0.0, 0.0], min_length=3, max_length=3)
+    orientation_xyzw: list[float] = Field(default=[0.0, 0.0, 0.0, 1.0], min_length=4, max_length=4)
+
+
 class ToolPoseGoal(Model):
     """Move a declared tool origin along a straight segment to a pose, turning by the shortest rotation.
 
@@ -165,12 +173,22 @@ class ToolPoseGoal(Model):
     profile: Literal["tool.pose.linear/1"]
     target: str
     frame_id: str = "world"
-    position_m: list[float] = Field(min_length=3, max_length=3)
-    orientation_xyzw: list[float] = Field(min_length=4, max_length=4)
+    position_m: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    orientation_xyzw: list[float] | None = Field(default=None, min_length=4, max_length=4)
+    delta_pose: ToolPoseDelta | None = None
     speed_m_s: float | None = Field(default=None, gt=0)
     position_tolerance_m: float | None = Field(default=None, gt=0)
     orientation_tolerance_rad: float | None = Field(default=None, gt=0)
     after: Literal["hold"] = "hold"
+
+    @model_validator(mode="after")
+    def _one_pose(self) -> Self:
+        if self.delta_pose is not None:
+            if self.position_m is not None or self.orientation_xyzw is not None:
+                raise ValueError("delta_pose cannot be combined with an absolute pose")
+        elif self.position_m is None or self.orientation_xyzw is None:
+            raise ValueError("give position_m and orientation_xyzw, or delta_pose")
+        return self
 
 
 class UnregisteredProfile(Model):
@@ -260,6 +278,7 @@ class JointTrajectoryLimits(Model):
     settle_velocity: float
     settle_time_s: float
     max_settle_wait_s: float = Field(default=2.0, gt=0)
+    max_blend_radius_rad: float | None = Field(default=None, gt=0)
 
 
 class HandPostureLimits(Model):
@@ -302,6 +321,8 @@ class ToolPoseLimits(Model):
     max_orientation_tolerance_rad: float
     settle_time_s: float
     max_settle_wait_s: float  # after the segment ends; a pose not reached by then fails the goal
+    trapezoid_acceleration_m_s2: float | None = Field(default=None, ge=0.05)
+    turn_equivalent_m_per_rad: float | None = Field(default=None, gt=0)
 
 
 # The limits a binding declares, for any registered profile; their `profile` field names which.

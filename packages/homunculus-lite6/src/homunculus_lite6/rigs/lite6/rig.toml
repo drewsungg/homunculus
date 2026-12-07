@@ -1,0 +1,42 @@
+description = "UFACTORY Lite 6 arm with a flange calibrated to the v2.5.100 controller"
+menagerie = "ufactory_lite6"
+model = "bench.xml"
+arm = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
+smooth = true
+arm_gravity_feedforward = true
+tool_site = "attachment_site"
+
+[collision_hulls]
+link4_c = "link4-hulls.json"
+
+# Fit to read-only forward kinematics from the operator’s Lite 6, firmware v2.5.100.
+
+[[body_transform]]
+body = "link1"
+pos = [-0.001223732, 0.000174119, 0.243294206]
+quat = [0.999997573, -0.00045912, -0.00144257, -0.001600931]
+
+[[body_transform]]
+body = "link2"
+pos = [-2.7134e-05, 0.000929554, -0.000204664]
+quat = [-0.498668615, 0.501504472, 0.49972797, 0.500094824]
+
+[[body_transform]]
+body = "link3"
+pos = [0.200837434, -0.001378455, 0.000932687]
+quat = [0.000547404, 0.706850872, 0.707301809, 0.009257246]
+
+[[body_transform]]
+body = "link4"
+pos = [0.087462852, -0.227587013, -0.00095041]
+quat = [0.706126745, 0.708083818, -0.001308661, 0.000783503]
+
+[[body_transform]]
+body = "link5"
+pos = [0.000204573, 2.6291e-05, -1.2405e-05]
+quat = [0.705916895, 0.70829307, 0.000851384, 0.001240994]
+
+[[body_transform]]
+body = "link6"
+pos = [-0.000232001, 0.062085633, -2.0492e-05]
+quat = [0.711007216, -0.703184658, -0.000133798, 0.000237509]
