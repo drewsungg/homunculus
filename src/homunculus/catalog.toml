@@ -19,3 +19,10 @@ aliases = ["lite-6", "ufactory-lite6", "lite6_real", "lite6-real"]
 backends = ["lite6_real"]
 rigs = ["lite6"]
 description = "UFACTORY Lite 6 6-DOF arm (xArm SDK + Gripper Lite + wrist camera + calibrated MuJoCo rig)"
+
+[bodies.studio]
+package = "homunculus-studio"
+subdirectory = "packages/homunculus-studio"
+aliases = ["oracle-studio"]
+commands = ["studio"]
+description = "Interactive 3D point-space Oracle Studio (Three.js viewport, checkpoint DAG, pure homunculus CLI export)"

@@ -34,19 +34,21 @@ would, and reports what was measured.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import itertools
 import json
 import math
 import secrets
+import struct
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import mujoco
 import mujoco_menagerie
@@ -55,7 +57,7 @@ from PIL import Image
 
 from .. import rigs
 from ..journal import Journal
-from ..kinematics import ModelKinematics
+from ..kinematics import ModelKinematics, compose_tf, quat_inv, quat_mul
 from ..models import (
     TERMINAL_GOAL_STATES,
     BackendInfo,
@@ -93,12 +95,15 @@ from ..runtime import (
     SystemClock,
 )
 from ..smooth import JointSmoothLimits
+from ..studio_host import ManualClock, PreviewResult, TaskHooks
 
 PERIOD_S = 0.01
 # Physics never runs more than this far behind the host clock; beyond it, time is dropped and counted as lag.
 MAX_CATCH_UP_S = 0.1
 VIDEO_FPS = 20.0
 JPEG_QUALITY = 90
+SNAPSHOT_MAGIC = b"HST1"
+SNAPSHOT_STATE_SPEC = int(mujoco.mjtState.mjSTATE_INTEGRATION)
 # The files of a Menagerie robot that are about it, not part of its model. They stay out of the folder a rig is
 # compiled in, so a rig may have a README and a LICENSE of its own.
 MENAGERIE_DOCUMENTS = ("README.md", "LICENSE", "CHANGELOG.md")
@@ -106,26 +111,75 @@ MENAGERIE_DOCUMENTS = ("README.md", "LICENSE", "CHANGELOG.md")
 OPTICAL = np.diag([1.0, -1.0, -1.0])
 
 
+def _parse_bool_option(name: str, value: bool | str | None) -> bool | None:
+    if value is None or isinstance(value, bool):
+        return value
+    cleaned = value.strip().lower()
+    if cleaned in ("true", "1", "yes"):
+        return True
+    if cleaned in ("false", "0", "no"):
+        return False
+    raise StartupError(f"backend option {name}={value!r} must be 'true' or 'false'")
+
+
+def _parse_float_vector(name: str, value: Sequence[float] | str | None, length: int) -> list[float] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = [p for p in value.replace(",", " ").split() if p]
+        try:
+            floats = [float(p) for p in parts]
+        except ValueError:
+            raise StartupError(f"backend option {name}={value!r} must contain {length} numbers") from None
+    else:
+        floats = [float(v) for v in value]
+    if len(floats) != length or not all(math.isfinite(v) for v in floats):
+        raise StartupError(f"backend option {name} requires exactly {length} finite numbers")
+    return floats
+
+
 def robots(
-    rig: str = "panda", robot_id: str | None = None, smooth: bool | str | None = None
+    rig: str = "panda",
+    robot_id: str | None = None,
+    smooth: bool | str | None = None,
+    scene: str | None = None,
+    mount: str | None = None,
+    mount_pos: str | None = None,
+    mount_quat: str | None = None,
+    clock_mode: Literal["realtime", "stepped"] = "realtime",
+    authoring: bool | str = False,
 ) -> dict[str, Backend]:
     """The robot `--backend mujoco` serves.
 
     Options: `rig`, the name of a demo or absorbed rig or the path of a rig folder (default: the Panda
-    at a table); `robot_id` (default: the rig folder's name); `smooth` ('true'/'false' to override rig.toml).
+    at a table); `robot_id` (default: the rig folder's name); `smooth` ('true'/'false' to override rig.toml);
+    `scene`, an optional task MJCF file to compose around the embodiment rig; `mount`, optional site name in
+    `scene` (default: `robot_mount` if present, else world origin); `mount_pos` / `mount_quat`, explicit base
+    pose overrides; `clock_mode` ('realtime' or 'stepped'); `authoring` ('true'/'false' for Studio capabilities).
     """
-    enable_smooth: bool | None
-    if smooth is None:
-        enable_smooth = None
-    elif isinstance(smooth, bool):
-        enable_smooth = smooth
-    elif smooth.strip().lower() in ("true", "1", "yes", "false", "0", "no"):
-        enable_smooth = smooth.strip().lower() in ("true", "1", "yes")
-    else:
-        raise StartupError(f"backend option smooth={smooth!r} must be 'true' or 'false'")
+    enable_smooth = _parse_bool_option("smooth", smooth)
+    enable_authoring = bool(_parse_bool_option("authoring", authoring))
+    if clock_mode not in ("realtime", "stepped"):
+        raise StartupError(f"backend option clock_mode={clock_mode!r} must be 'realtime' or 'stepped'")
+    scene_path = Path(scene).expanduser().resolve() if scene else None
+    pos = _parse_float_vector("mount_pos", mount_pos, 3)
+    quat = _parse_float_vector("mount_quat", mount_quat, 4)
     folder = rigs.find(rig)
     default_id = folder.name if ("/" in rig or rig.startswith(".")) else rig.lower()
-    return {robot_id or default_id: MujocoBackend(SystemClock(), folder, smooth=enable_smooth)}
+    clock: Clock = ManualClock() if clock_mode == "stepped" else SystemClock()
+    return {
+        robot_id or default_id: MujocoBackend(
+            clock,
+            folder,
+            smooth=enable_smooth,
+            scene=scene_path,
+            mount=mount,
+            mount_pos=pos,
+            mount_quat=quat,
+            clock_mode=clock_mode,
+            authoring=enable_authoring,
+        )
+    }
 
 
 def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> None:
@@ -179,8 +233,113 @@ def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> None:
         spec.delete(geom)
 
 
-def _compile(folder: Path, rig: rigs.Rig) -> tuple[mujoco.MjModel, dict[str, str]]:
-    """The rig's model, compiled, and the revisions that say what it was compiled from.
+def _hash_directory(digest: Any, root: Path, prefix: str = "") -> None:
+    for directory, subdirectories, names in root.walk(follow_symlinks=True):
+        subdirectories[:] = sorted(name for name in subdirectories if not name.startswith("."))
+        for name in sorted(name for name in names if not name.startswith(".")):
+            content = (directory / name).read_bytes()
+            beside = prefix + (directory / name).relative_to(root).as_posix()
+            digest.update(f"{beside}\0{len(content)}\0".encode() + content)
+
+
+def _robot_root_bodies(spec: mujoco.MjSpec, rig: rigs.Rig) -> set[str]:
+    """Top-level worldbody children belonging to the embodiment (excluding demo props like tables or mugs)."""
+    roots: set[str] = set()
+
+    def add_root(body: Any) -> None:
+        cur = body
+        while cur is not None and cur.parent is not None and cur.parent.name != "world":
+            cur = cur.parent
+        if cur is not None and cur.name != "world":
+            roots.add(cur.name)
+
+    for jname in (*rig.arm, *rig.gripper):
+        joint = spec.joint(jname)
+        if joint is not None:
+            add_root(joint.parent)
+    for mount in rig.mount:
+        add_root(spec.body(mount.body))
+    if rig.tool_site is not None:
+        site = spec.site(rig.tool_site)
+        if site is not None:
+            add_root(site.parent)
+        else:
+            add_root(spec.body(rig.tool_site))
+    for cname in rig.cameras:
+        cam = spec.camera(cname)
+        if cam is not None and cam.parent is not None and cam.parent.name != "world":
+            add_root(cam.parent)
+    return roots
+
+
+def _compose_scene(
+    robot_spec: mujoco.MjSpec,
+    rig: rigs.Rig,
+    scene: Path,
+    *,
+    mount: str | None = None,
+    mount_pos: Sequence[float] | None = None,
+    mount_quat: Sequence[float] | None = None,
+) -> None:
+    """Strip demo props from `robot_spec`, position the embodiment, and attach `scene` into it."""
+    if not scene.is_file():
+        raise StartupError(f"scene file not found: {scene}")
+    try:
+        env_spec = mujoco.MjSpec.from_file(str(scene))
+    except ValueError as error:
+        raise StartupError(f"cannot load scene {scene}: {error}") from None
+
+    roots = _robot_root_bodies(robot_spec, rig)
+    for body in list(robot_spec.worldbody.bodies):
+        if body.name not in roots:
+            robot_spec.delete(body)
+    for geom in list(robot_spec.worldbody.geoms):
+        robot_spec.delete(geom)
+    for light in list(robot_spec.worldbody.lights):
+        robot_spec.delete(light)
+    for cam in list(robot_spec.worldbody.cameras):
+        robot_spec.delete(cam)
+
+    base_pos: list[float] | None = None
+    base_quat: list[float] | None = None
+    site_name = mount or "robot_mount"
+    site = env_spec.site(site_name)
+    if site is None:
+        if mount is not None:
+            raise StartupError(f"scene {scene} has no mount site named {mount!r}")
+    else:
+        base_pos = [float(v) for v in site.pos]
+        base_quat = [float(v) for v in site.quat]
+
+    if mount_pos is not None:
+        base_pos = [float(v) for v in mount_pos]
+    if mount_quat is not None:
+        base_quat = [float(v) for v in mount_quat]
+
+    if base_pos is not None or base_quat is not None:
+        m_pos = base_pos or [0.0, 0.0, 0.0]
+        m_wxyz = base_quat or [1.0, 0.0, 0.0, 0.0]
+        m_xyzw = [m_wxyz[1], m_wxyz[2], m_wxyz[3], m_wxyz[0]]
+        for rname in roots:
+            rb = robot_spec.body(rname)
+            r_xyzw = [float(rb.quat[1]), float(rb.quat[2]), float(rb.quat[3]), float(rb.quat[0])]
+            new_pos, new_xyzw = compose_tf(m_pos, m_xyzw, [float(v) for v in rb.pos], r_xyzw)
+            rb.pos = new_pos
+            rb.quat = [new_xyzw[3], new_xyzw[0], new_xyzw[1], new_xyzw[2]]
+
+    robot_spec.attach(env_spec, prefix="env_", frame=robot_spec.worldbody.add_frame())
+
+
+def _compile(
+    folder: Path,
+    rig: rigs.Rig,
+    *,
+    scene: Path | None = None,
+    mount: str | None = None,
+    mount_pos: Sequence[float] | None = None,
+    mount_quat: Sequence[float] | None = None,
+) -> tuple[mujoco.MjModel, dict[str, str]]:
+    """The rig's model, compiled (optionally composed with a task `scene`), and its content revisions.
 
     A model can only `<include>` a robot that sits in its own folder: MuJoCo looks for an included file's meshes
     from the including file. So the rig's files and its Menagerie robot's files are set side by side, as links,
@@ -217,16 +376,25 @@ def _compile(folder: Path, rig: rigs.Rig) -> tuple[mujoco.MjModel, dict[str, str
         # on every machine and changes when any file the model includes does. The compiled model would not do:
         # it records the path of this temporary folder. A file the model names by an absolute path is not in it.
         digest = hashlib.sha256()
-        for directory, subdirectories, names in side_by_side.walk(follow_symlinks=True):
-            subdirectories[:] = sorted(name for name in subdirectories if not name.startswith("."))
-            for name in sorted(name for name in names if not name.startswith(".")):
-                content = (directory / name).read_bytes()
-                beside = (directory / name).relative_to(side_by_side).as_posix()
-                digest.update(f"{beside}\0{len(content)}\0".encode() + content)
+        _hash_directory(digest, side_by_side)
+        if scene is not None:
+            if not scene.is_file():
+                raise StartupError(f"scene file not found: {scene}")
+            _hash_directory(digest, scene.parent, prefix="scene/")
+            digest.update(
+                json.dumps(
+                    {"scene": scene.name, "mount": mount, "mount_pos": list(mount_pos) if mount_pos else None,
+                     "mount_quat": list(mount_quat) if mount_quat else None},
+                    sort_keys=True,
+                ).encode()
+            )
+            source["scene"] = scene.name
         revisions = {"model_sha256": digest.hexdigest()[:12], **source}
         try:
             spec = mujoco.MjSpec.from_file(str(side_by_side / rig.model))
             configure_rig(spec, folder, rig)
+            if scene is not None:
+                _compose_scene(spec, rig, scene, mount=mount, mount_pos=mount_pos, mount_quat=mount_quat)
             return spec.compile(), revisions
         except ValueError as error:
             raise StartupError(f"cannot load the model {rig.model} of the rig {folder}: {error}") from None
@@ -264,14 +432,38 @@ class _Group:
 class MujocoBackend(Backend):
     reports_goal_samples = True
 
-    def __init__(self, clock: Clock, folder: Path, *, smooth: bool | None = None):
+    def __init__(
+        self,
+        clock: Clock,
+        folder: Path,
+        *,
+        smooth: bool | None = None,
+        scene: Path | None = None,
+        mount: str | None = None,
+        mount_pos: Sequence[float] | None = None,
+        mount_quat: Sequence[float] | None = None,
+        clock_mode: Literal["realtime", "stepped"] = "realtime",
+        authoring: bool = False,
+        hooks: TaskHooks | None = None,
+    ):
         """`folder` is a rig: rig.toml and the model it names."""
         rig = rigs.load(folder)
         self._smooth = rig.smooth if smooth is None else smooth
+        self._clock_mode: Literal["realtime", "stepped"] = clock_mode
+        self._authoring = authoring
+        self._hooks = hooks
         arm, gripper, cameras = rig.arm, rig.gripper, rig.cameras
-        self._model, revisions = _compile(folder, rig)
+        self._model, revisions = _compile(
+            folder,
+            rig,
+            scene=scene,
+            mount=mount,
+            mount_pos=mount_pos,
+            mount_quat=mount_quat,
+        )
         name = self._model.names.split(b"\0", 1)[0].decode()  # <mujoco model="...">
         self._revisions = {"robot_description": name, **revisions}
+        self._scene_sha256 = revisions["model_sha256"]
         self._notice = (
             f"MuJoCo simulation of the model {name!r}, from the rig {folder.name!r}. "
             "Results are simulated physics, not a physical robot."
@@ -291,16 +483,29 @@ class MujocoBackend(Backend):
 
         model = self._model
         named = [model.camera(i).name for i in range(model.ncam) if model.camera(i).name]
-        for camera in cameras:
-            if camera not in named:
-                raise StartupError(
-                    f"the rig's model has no camera named {camera!r}; it has {named}. rig.toml's `cameras` names "
-                    "the robot's own, and each `[[mount]]` adds one"
-                )
+        if scene is None:
+            for camera in cameras:
+                if camera not in named:
+                    raise StartupError(
+                        f"the rig's model has no camera named {camera!r}; it has {named}. rig.toml's `cameras` names "
+                        "the robot's own, and each `[[mount]]` adds one"
+                    )
+            self._cameras = {cname: "camera" if cname in cameras else "spectator_camera" for cname in named}
+        else:
+            robot_cameras = set(cameras)
+            self._cameras = {}
+            for cname in named:
+                if cname in robot_cameras or (
+                    cname.startswith("env_")
+                    and "overview" not in cname.lower()
+                    and "spectator" not in cname.lower()
+                ):
+                    self._cameras[cname] = "camera"
+                else:
+                    self._cameras[cname] = "spectator_camera"
         for camera in named:
             if model.cam_sensorsize[model.camera(camera).id].any():
                 raise StartupError(f"camera {camera!r} sets a sensor size; only cameras set by fovy are supported")
-        self._cameras = {name: "camera" if name in cameras else "spectator_camera" for name in named}
         # Captures render on one thread of their own. The renderer's OpenGL context stays locked to the thread
         # that first used it: used, or even freed, from another thread, it waits for that one forever.
         self._render_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mujoco-camera")
@@ -542,13 +747,14 @@ class MujocoBackend(Backend):
             ),
             world_id=self._world_id(),
             mode="position_control",
-            clock_mode="realtime",
+            clock_mode=self._clock_mode,
             clocks=[
                 ClockInfo(
                     id="mujoco_sim",
                     epoch=self._world_id(),
                     description=(
-                        f"simulation time in {self._model.opt.timestep:g} s steps, advanced in real time; "
+                        f"simulation time in {self._model.opt.timestep:g} s steps, "
+                        f"advanced {'on demand' if self._clock_mode == 'stepped' else 'in real time'}; "
                         "zero at world reset"
                     ),
                 )
@@ -588,6 +794,19 @@ class MujocoBackend(Backend):
             management=[
                 OperationSpec(name="recover", scope="live"),
                 OperationSpec(name="world.reset", scope="context_reset"),
+                *(
+                    [
+                        OperationSpec(name="studio.snapshot", scope="live"),
+                        OperationSpec(name="studio.restore", scope="live"),
+                    ]
+                    if self._authoring
+                    else []
+                ),
+                *(
+                    [OperationSpec(name="studio.apply_perturbation", scope="live")]
+                    if self._authoring and self._hooks is not None and self._hooks.has_perturbations
+                    else []
+                ),
             ],
             period_s=PERIOD_S,
         )
@@ -624,7 +843,198 @@ class MujocoBackend(Backend):
                 self._world += 1
                 self._reset()
             return {"world_id": self._world_id()}
+        if self._authoring and operation == "studio.snapshot":
+            return self._snapshot_world()
+        if self._authoring and operation == "studio.restore":
+            raw = parameters.get("snapshot_b64")
+            if not isinstance(raw, str) or not raw:
+                raise RobotError("invalid_request", "studio.restore requires a non-empty snapshot_b64 string")
+            return self._restore_world(raw)
+        if (
+            self._authoring
+            and operation == "studio.apply_perturbation"
+            and self._hooks is not None
+            and self._hooks.has_perturbations
+        ):
+            kind = parameters.get("kind")
+            if not isinstance(kind, str) or not kind:
+                raise RobotError("invalid_request", "studio.apply_perturbation requires a non-empty kind string")
+            params = parameters.get("params") or {}
+            if not isinstance(params, dict):
+                raise RobotError("invalid_request", "studio.apply_perturbation params must be an object")
+            with self._stepping:
+                try:
+                    self._hooks.apply_perturbation(kind, params, self._model, self._data)
+                except ValueError as error:
+                    raise RobotError("invalid_request", str(error)) from None
+                mujoco.mj_forward(self._model, self._data)
+                for group in self._groups.values():
+                    self._hold_measured(group)
+            return {"sim_time_s": float(self._data.time)}
         raise RobotError("unsupported_operation", f"the MuJoCo backend has no {operation}", operation=operation)
+
+    def _snapshot_world(self) -> dict[str, Any]:
+        with self._stepping:
+            mujoco.mj_forward(self._model, self._data)
+            state_len = mujoco.mj_stateSize(self._model, SNAPSHOT_STATE_SPEC)
+            mj_state = np.empty(state_len, dtype=np.float64)
+            mujoco.mj_getState(self._model, self._data, mj_state, SNAPSHOT_STATE_SPEC)
+            header = {
+                "model_sha256": self._scene_sha256,
+                "behind": float(self._behind),
+                "lag": float(self._lag),
+                "groups": {
+                    rid: {
+                        "reference": group.reference.tolist(),
+                        "reference_velocity": group.reference_velocity.tolist(),
+                        "reference_acceleration": group.reference_acceleration.tolist(),
+                        "still_for": float(group.still_for),
+                    }
+                    for rid, group in self._groups.items()
+                },
+                "hooks": self._hooks.snapshot_extra() if self._hooks is not None else {},
+            }
+            sim_time = float(self._data.time)
+        header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        blob = SNAPSHOT_MAGIC + struct.pack("<I", len(header_bytes)) + header_bytes + mj_state.tobytes()
+        return {
+            "snapshot_b64": base64.b64encode(blob).decode("ascii"),
+            "sim_time_s": sim_time,
+            "model_sha256": self._scene_sha256,
+        }
+
+    def _restore_world(self, snapshot_b64: str) -> dict[str, Any]:
+        try:
+            blob = base64.b64decode(snapshot_b64, validate=True)
+        except ValueError:
+            raise RobotError("invalid_request", "studio.restore snapshot_b64 is not valid base64") from None
+        if len(blob) < 8 or blob[:4] != SNAPSHOT_MAGIC:
+            raise RobotError("invalid_request", "studio.restore snapshot has unrecognized header")
+        (header_len,) = struct.unpack_from("<I", blob, 4)
+        payload_offset = 8 + header_len
+        if payload_offset > len(blob):
+            raise RobotError("invalid_request", "studio.restore snapshot header is truncated")
+        try:
+            header = json.loads(blob[8:payload_offset].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise RobotError("invalid_request", "studio.restore snapshot header is not valid JSON") from None
+        if header.get("model_sha256") != self._scene_sha256:
+            raise RobotError(
+                "stale_context",
+                f"snapshot model_sha256 {header.get('model_sha256')!r} does not match "
+                f"loaded scene {self._scene_sha256!r}",
+            )
+        state_len = mujoco.mj_stateSize(self._model, SNAPSHOT_STATE_SPEC)
+        raw_state = blob[payload_offset:]
+        if len(raw_state) != state_len * 8:
+            raise RobotError("invalid_request", "studio.restore snapshot physics state size does not match model")
+        mj_state = np.frombuffer(raw_state, dtype=np.float64)
+        groups_meta = header.get("groups", {})
+        if set(groups_meta) != set(self._groups):
+            raise RobotError("invalid_request", "studio.restore snapshot control groups do not match backend")
+        with self._stepping:
+            mujoco.mj_setState(self._model, self._data, mj_state, SNAPSHOT_STATE_SPEC)
+            mujoco.mj_forward(self._model, self._data)
+            for rid, group in self._groups.items():
+                gm = groups_meta[rid]
+                group.reference = np.asarray(gm["reference"], dtype=float)
+                group.reference_velocity = np.asarray(gm["reference_velocity"], dtype=float)
+                group.reference_acceleration = np.asarray(gm["reference_acceleration"], dtype=float)
+                group.still_for = float(gm["still_for"])
+                group.motion = None
+            self._behind = float(header.get("behind", 0.0))
+            self._lag = float(header.get("lag", 0.0))
+            self._last = None
+            if self._hooks is not None:
+                self._hooks.restore_extra(header.get("hooks") or {})
+            sim_time = float(self._data.time)
+        return {"sim_time_s": sim_time, "world_id": self._world_id()}
+
+    # -- StudioHost protocol (authoring-only) ------------------------------
+
+    @property
+    def clock(self) -> Clock:
+        return self._clock
+
+    def studio_model(self) -> mujoco.MjModel:
+        return self._model
+
+    def studio_scene_sha256(self) -> str:
+        return self._scene_sha256
+
+    def studio_copy_frame(self, dst: mujoco.MjData) -> None:
+        with self._stepping:
+            mujoco.mj_copyData(dst, self._model, self._data)
+
+    def studio_preview(
+        self,
+        dst: mujoco.MjData,
+        *,
+        target: str | None = None,
+        position_m: Sequence[float] | None = None,
+        orientation_xyzw: Sequence[float] | None = None,
+        joint_positions: Mapping[str, float] | None = None,
+    ) -> PreviewResult:
+        if not self._authoring:
+            raise RobotError("unsupported_operation", "kinematic preview requires authoring=True")
+        self.studio_copy_frame(dst)
+        cur_q = {
+            name: float(dst.qpos[adr])
+            for group in self._groups.values()
+            for name, adr in zip(group.spec.joints, group.qpos, strict=True)
+        }
+        pos_err: float | None = None
+        ori_err: float | None = None
+        reachable = True
+        detail: str | None = None
+        if joint_positions:
+            for group in self._groups.values():
+                for name, adr in zip(group.spec.joints, group.qpos, strict=True):
+                    if name in joint_positions:
+                        jid = self._model.joint(name).id
+                        lo, hi = float(self._model.jnt_range[jid, 0]), float(self._model.jnt_range[jid, 1])
+                        val = float(np.clip(joint_positions[name], lo, hi))
+                        dst.qpos[adr] = val
+                        cur_q[name] = val
+        elif position_m is not None:
+            if self._tool_limits is None:
+                raise RobotError("unsupported_profile", "this rig has no tool_site for Cartesian IK preview")
+            solved = self._kinematics.ik_step(
+                cur_q,
+                position_m,
+                orientation_xyzw,
+                joint_names=self._tool_joints,
+                damping=0.025,
+                max_iters=25,
+                rot_weight=0.4 if orientation_xyzw is not None else 0.0,
+            )
+            arm_group = self._groups["arm"]
+            for name, adr in zip(arm_group.spec.joints, arm_group.qpos, strict=True):
+                if name in solved:
+                    dst.qpos[adr] = solved[name]
+                    cur_q[name] = solved[name]
+            actual_pos, actual_quat = self._kinematics.tool_pose(cur_q)
+            pos_err = float(np.linalg.norm(np.asarray(position_m, dtype=float) - np.asarray(actual_pos)))
+            if orientation_xyzw is not None:
+                q_rel = quat_mul(orientation_xyzw, quat_inv(actual_quat))
+                ori_err = 2.0 * math.acos(min(1.0, abs(float(q_rel[3]))))
+            reachable = pos_err <= 0.015 and (ori_err is None or ori_err <= 0.15)
+            if not reachable:
+                detail = f"IK residual {pos_err * 1000:.1f} mm"
+        mujoco.mj_kinematics(self._model, dst)
+        mujoco.mj_comPos(self._model, dst)
+        tool_poses: dict[str, Pose] = {}
+        if self._tool_limits is not None:
+            t_pos, t_quat = self._kinematics.tool_pose(cur_q)
+            tool_poses["arm"] = Pose(frame_id="world", position_m=t_pos, orientation_xyzw=t_quat)
+        return PreviewResult(
+            reachable=reachable,
+            position_error_m=round(pos_err, 5) if pos_err is not None else None,
+            orientation_error_rad=round(ori_err, 5) if ori_err is not None else None,
+            tool_poses=tool_poses,
+            joint_positions={k: round(v, 5) for k, v in cur_q.items()},
+            detail=detail,
+        )
 
     def capture(self, sensor: str) -> list[Frame]:
         return [self._render_thread.submit(self._render, sensor).result()]
@@ -688,16 +1098,19 @@ class MujocoBackend(Backend):
         if self._last is not None:
             self._behind += max(0.0, now - self._last)
         self._last = now
-        if self._behind > MAX_CATCH_UP_S:
+        if self._clock_mode == "realtime" and self._behind > MAX_CATCH_UP_S:
             self._lag += self._behind - MAX_CATCH_UP_S
             self._behind = MAX_CATCH_UP_S
         step = model.opt.timestep
+        n_steps = int(self._behind / step + 1e-9) if self._clock_mode == "stepped" else int(self._behind / step)
         with self._stepping:  # a capture copies the world between steps, never halfway through one
-            for _ in range(int(self._behind / step)):
+            for _ in range(n_steps):
                 for group in self._groups.values():
                     self._control(group, step)
                 mujoco.mj_step(model, data)
-                self._behind -= step
+                if self._hooks is not None:
+                    self._hooks.on_step(model, data)
+                self._behind = max(0.0, self._behind - step)
 
         all_qpos = {
             name: q
@@ -847,16 +1260,6 @@ class Step:
     detail: str
 
 
-class _SteppedClock:
-    """Time that moves only when the check moves it, so a check takes as long as its physics takes to compute."""
-
-    def __init__(self) -> None:
-        self.t = 0.0
-
-    def now(self) -> float:
-        return self.t
-
-
 def check(folder: Path, images: Path) -> list[Step]:
     """Drive a rig as a client would, through the runtime and its judges, and say what was measured.
 
@@ -869,7 +1272,7 @@ def check(folder: Path, images: Path) -> list[Step]:
     hundredth of its stiffness still passes. It does not show that a camera is aimed well either: a camera
     inside a mesh still renders a picture. Look at the pictures.
     """
-    clock = _SteppedClock()
+    clock = ManualClock()
     steps: list[Step] = []
     with (
         MujocoBackend(clock, folder) as backend,

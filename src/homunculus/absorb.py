@@ -17,6 +17,7 @@ import site
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,12 +26,13 @@ from .runtime import StartupError
 
 BACKEND_ENTRY_POINTS = "homunculus.backends"
 RIG_ENTRY_POINTS = "homunculus.rigs"
+COMMAND_ENTRY_POINTS = "homunculus.commands"
 _CATALOG_PATH = Path(__file__).parent / "catalog.toml"
 
 
 @dataclass(frozen=True)
 class BodyEntry:
-    """One official embodiment declared in `catalog.toml`."""
+    """One official plugin declared in `catalog.toml`."""
 
     name: str
     package: str
@@ -39,6 +41,7 @@ class BodyEntry:
     aliases: tuple[str, ...] = ()
     backends: tuple[str, ...] = ()
     rigs: tuple[str, ...] = ()
+    commands: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,7 @@ class BodyStatus:
     backends: list[str]
     rigs: list[str]
     description: str
+    commands: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -68,7 +72,15 @@ class AbsorbResult:
     overlay: str
     backends: list[str]
     rigs: list[str]
+    commands: list[str] = field(default_factory=list)
     sim_checks: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+
+
+@dataclass
+class _Discovered:
+    backends: list[str] = field(default_factory=list)
+    rigs: list[str] = field(default_factory=list)
+    commands: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -125,6 +137,7 @@ def load_catalog() -> Catalog:
             aliases=tuple(str(a) for a in cfg.get("aliases", ())),
             backends=tuple(str(b) for b in cfg.get("backends", ())),
             rigs=tuple(str(r) for r in cfg.get("rigs", ())),
+            commands=tuple(str(c) for c in cfg.get("commands", ())),
         )
     return Catalog(repo=str(raw["repo"]), ref=str(raw.get("ref", "main")), bodies=bodies)
 
@@ -162,6 +175,27 @@ def hint_for_rig(rig: str) -> str | None:
     return None
 
 
+def hint_for_command(command: str) -> str | None:
+    cat = load_catalog()
+    key = command.strip().lower()
+    for entry in cat.bodies.values():
+        if any(c.lower() == key for c in entry.commands):
+            return f"run: homunculus absorb {entry.name}"
+    return None
+
+
+def load_command(name: str) -> Callable[[list[str]], int]:
+    """Load an installed `homunculus.commands` entry point by name, or explain how to absorb it."""
+    activate_plugins()
+    for ep in importlib.metadata.entry_points(group=COMMAND_ENTRY_POINTS):
+        if ep.name == name:
+            return ep.load()
+    hint = hint_for_command(name)
+    if hint:
+        raise StartupError(f"command {name!r} is not installed yet — {hint}")
+    raise StartupError(f"no plugin command named {name!r} is installed")
+
+
 def _local_workspace_root() -> Path | None:
     """Return the local git workspace root if homunculus is running from a checkout containing `packages/`."""
     candidate = Path(__file__).resolve().parents[2]
@@ -176,20 +210,25 @@ def _is_direct_source(target: str) -> bool:
     return Path(target).expanduser().exists()
 
 
-def _discovered_by_dist(home: Path | None = None) -> dict[str, tuple[list[str], list[str]]]:
-    """Return `{normalized_dist_name: (backends, rigs)}` across all active environments."""
+def _discovered_by_dist(home: Path | None = None) -> dict[str, _Discovered]:
+    """Return `{normalized_dist_name: _Discovered}` across all active environments."""
     activate_plugins(home)
-    by_dist: dict[str, tuple[list[str], list[str]]] = {}
-    for group, idx in ((BACKEND_ENTRY_POINTS, 0), (RIG_ENTRY_POINTS, 1)):
+    by_dist: dict[str, _Discovered] = {}
+    group_attrs = (
+        (BACKEND_ENTRY_POINTS, "backends"),
+        (RIG_ENTRY_POINTS, "rigs"),
+        (COMMAND_ENTRY_POINTS, "commands"),
+    )
+    for group, attr in group_attrs:
         for ep in importlib.metadata.entry_points(group=group):
             dist_name = _norm(ep.dist.name) if ep.dist is not None else "__unknown__"
-            backends, rigs = by_dist.setdefault(dist_name, ([], []))
-            bucket = backends if idx == 0 else rigs
+            bucket: list[str] = getattr(by_dist.setdefault(dist_name, _Discovered()), attr)
             if ep.name not in bucket:
                 bucket.append(ep.name)
-    for backends, rigs in by_dist.values():
-        backends.sort()
-        rigs.sort()
+    for item in by_dist.values():
+        item.backends.sort()
+        item.rigs.sort()
+        item.commands.sort()
     return by_dist
 
 
@@ -215,8 +254,11 @@ def list_bodies(home: Path | None = None) -> list[BodyStatus]:
     for entry in cat.bodies.values():
         key = _norm(entry.package)
         seen.add(key)
-        installed_backends, installed_rigs = by_dist.get(key, ([], []))
-        absorbed = key in overlay or bool(installed_backends or installed_rigs)
+        disc = by_dist.get(key)
+        installed_backends = disc.backends if disc else []
+        installed_rigs = disc.rigs if disc else []
+        installed_commands = disc.commands if disc else []
+        absorbed = key in overlay or bool(installed_backends or installed_rigs or installed_commands)
         statuses.append(
             BodyStatus(
                 name=entry.name,
@@ -225,10 +267,11 @@ def list_bodies(home: Path | None = None) -> list[BodyStatus]:
                 source="catalog",
                 backends=installed_backends or list(entry.backends),
                 rigs=installed_rigs or list(entry.rigs),
+                commands=installed_commands or list(entry.commands),
                 description=entry.description,
             )
         )
-    for dist_key, (backends, rigs) in sorted(by_dist.items()):
+    for dist_key, disc in sorted(by_dist.items()):
         if dist_key in seen or dist_key == "__unknown__":
             continue
         pkg = overlay.get(dist_key, dist_key)
@@ -238,9 +281,10 @@ def list_bodies(home: Path | None = None) -> list[BodyStatus]:
                 package=pkg,
                 absorbed=True,
                 source="external",
-                backends=backends,
-                rigs=rigs,
-                description="External absorbed embodiment plugin",
+                backends=disc.backends,
+                rigs=disc.rigs,
+                commands=disc.commands,
+                description="External absorbed plugin",
             )
         )
     return statuses
@@ -350,13 +394,19 @@ def absorb(
         dist_key = _norm(entry.package)
         pkg_name = after_overlay.get(dist_key, entry.package)
         body_name = entry.name
-        backends, rigs = by_dist.get(dist_key, (list(entry.backends), list(entry.rigs)))
+        disc = by_dist.get(dist_key)
+        backends = disc.backends if disc else list(entry.backends)
+        rigs = disc.rigs if disc else list(entry.rigs)
+        commands = disc.commands if disc else list(entry.commands)
     else:
         added = [k for k in after_overlay if k not in before and k in by_dist]
         dist_key = added[0] if added else next((k for k in after_overlay if k in by_dist), "")
         pkg_name = after_overlay.get(dist_key, target)
         body_name = pkg_name
-        backends, rigs = by_dist.get(dist_key, ([], []))
+        disc = by_dist.get(dist_key)
+        backends = disc.backends if disc else []
+        rigs = disc.rigs if disc else []
+        commands = disc.commands if disc else []
 
     sim_checks: dict[str, list[dict[str, Any]]] = {}
     if sim and rigs:
@@ -381,6 +431,7 @@ def absorb(
         overlay=str(overlay),
         backends=backends,
         rigs=rigs,
+        commands=commands,
         sim_checks=sim_checks,
     )
 
