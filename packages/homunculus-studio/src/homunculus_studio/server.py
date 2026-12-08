@@ -178,7 +178,8 @@ def create_app(session: StudioSession) -> FastAPI:
         target = pack.textures_dir / safe
         if not target.is_file():
             raise HTTPException(status_code=404, detail=f"Unknown texture {safe!r}")
-        return FileResponse(target, media_type="image/png")
+        media = "image/webp" if target.suffix == ".webp" else "image/png"
+        return FileResponse(target, media_type=media)
 
     @app.post("/api/format-cli")
     def post_format_cli(req: FormatCliRequest) -> dict[str, Any]:

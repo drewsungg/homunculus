@@ -116,11 +116,52 @@ function buildStudioEnvironment(glRenderer) {
   boxGeo.dispose();
   for (const mat of tempMats) mat.dispose();
   pmrem.dispose();
-  return rt.texture;
+  return rt;
 }
 
-scene.environment = buildStudioEnvironment(renderer);
+let activeEnvRT = buildStudioEnvironment(renderer);
+let envLoadGen = 0;
+scene.environment = activeEnvRT.texture;
 if ('environmentIntensity' in scene) scene.environmentIntensity = 0.9;
+
+const cubeLoader = new THREE.CubeTextureLoader();
+
+function setSceneEnvironmentRT(rt, rotateZUp) {
+  if (activeEnvRT) activeEnvRT.dispose();
+  activeEnvRT = rt;
+  scene.environment = rt.texture;
+  if (scene.environmentRotation) {
+    scene.environmentRotation.set(rotateZUp ? Math.PI / 2 : 0, 0, 0);
+  }
+}
+
+function applyEnvironmentCubemap(faceUrls) {
+  const gen = ++envLoadGen;
+  if (!Array.isArray(faceUrls) || faceUrls.length !== 6) {
+    setSceneEnvironmentRT(buildStudioEnvironment(renderer), false);
+    return;
+  }
+  cubeLoader.load(
+    faceUrls,
+    (cubeTex) => {
+      if (gen !== envLoadGen) {
+        cubeTex.dispose();
+        return;
+      }
+      cubeTex.colorSpace = THREE.SRGBColorSpace;
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const rt = pmrem.fromCubemap(cubeTex);
+      cubeTex.dispose();
+      pmrem.dispose();
+      // MuJoCo cubemaps use OpenGL +Y-up faces; rotate +90 deg around X for our +Z-up world.
+      setSceneEnvironmentRT(rt, true);
+    },
+    undefined,
+    () => {
+      if (gen === envLoadGen) setSceneEnvironmentRT(buildStudioEnvironment(renderer), false);
+    }
+  );
+}
 
 const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.02, 100);
 camera.up.set(0, 0, 1);
@@ -335,6 +376,13 @@ function buildGeomMesh(g, meshesBin, sceneMeta, matById) {
     geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geom.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
     geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    if (entry.indices_count > 0) {
+      const idx =
+        entry.index_type === 'u16'
+          ? new Uint16Array(meshesBin, entry.idx_offset, entry.indices_count)
+          : new Uint32Array(meshesBin, entry.idx_offset, entry.indices_count);
+      geom.setIndex(new THREE.BufferAttribute(idx, 1));
+    }
   } else {
     geom = new THREE.BoxGeometry(0.02, 0.02, 0.02);
   }
@@ -392,6 +440,7 @@ async function load3DScene() {
   const meshesBin = await binResp.arrayBuffer();
   state.sceneMeta = meta;
   rebuildSceneLights(meta.lights || []);
+  applyEnvironmentCubemap(meta.environment_faces);
 
   const matById = {};
   for (const m of meta.materials || []) matById[m.id] = m;

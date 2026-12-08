@@ -21,8 +21,9 @@ from PIL import Image
 from homunculus.cameras import camera_resolution_for_model, read_mujoco_intrinsics
 from homunculus.studio_host import STUDIO_CAMERA_SLOT_PREFIX
 
-PACKER_VERSION = "v3"
+PACKER_VERSION = "v4"
 MAX_TEX_DIM = 1024
+ENV_FACE_DIM = 256
 TEXROLE_RGB = int(mujoco.mjtTextureRole.mjTEXROLE_RGB)
 TEXROLE_OCCLUSION = int(mujoco.mjtTextureRole.mjTEXROLE_OCCLUSION)
 TEXROLE_ROUGHNESS = int(mujoco.mjtTextureRole.mjTEXROLE_ROUGHNESS)
@@ -38,6 +39,10 @@ PBR_TEX_ROLES: tuple[tuple[str, int], ...] = (
     ("orm_url", TEXROLE_ORM),
 )
 TEX_2D = int(mujoco.mjtTexture.mjTEXTURE_2D)
+TEX_CUBE_TYPES = frozenset({
+    int(mujoco.mjtTexture.mjTEXTURE_CUBE),
+    int(mujoco.mjtTexture.mjTEXTURE_SKYBOX),
+})
 GEOM_MESH = int(mujoco.mjtGeom.mjGEOM_MESH)
 LIGHT_TYPE_NAMES = {
     int(mujoco.mjtLightType.mjLIGHT_SPOT): "spot",
@@ -55,36 +60,59 @@ def _flat_normals(pos: np.ndarray) -> np.ndarray:
     return np.repeat(fn, 3, axis=0).astype(np.float32)
 
 
-def _extract_mesh_buffers(model: mujoco.MjModel, mid: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _extract_mesh_buffers(
+    model: mujoco.MjModel, mid: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Return `(pos, nrm, uv, indices)` with shared `(v, n, tc)` corners deduplicated for indexed WebGL draw."""
     v_adr, v_num = int(model.mesh_vertadr[mid]), int(model.mesh_vertnum[mid])
     f_adr, f_num = int(model.mesh_faceadr[mid]), int(model.mesh_facenum[mid])
     if f_num == 0 or v_num == 0:
         empty3 = np.zeros((0, 3), dtype=np.float32)
-        return empty3, empty3, np.zeros((0, 2), dtype=np.float32)
+        return empty3, empty3, np.zeros((0, 2), dtype=np.float32), None
 
     verts = model.mesh_vert[v_adr : v_adr + v_num]
-    faces = model.mesh_face[f_adr : f_adr + f_num]
-    pos = np.ascontiguousarray(verts[faces].reshape(-1, 3), dtype=np.float32)
+    faces_flat = model.mesh_face[f_adr : f_adr + f_num].reshape(-1)
 
     n_adr, n_num = int(model.mesh_normaladr[mid]), int(model.mesh_normalnum[mid])
-    fn_idx = model.mesh_facenormal[f_adr : f_adr + f_num]
-    if n_num > 0 and int(fn_idx.min()) >= 0 and int(fn_idx.max()) < n_num:
-        normals = model.mesh_normal[n_adr : n_adr + n_num]
-        nrm = np.ascontiguousarray(normals[fn_idx].reshape(-1, 3), dtype=np.float32)
-    else:
-        nrm = _flat_normals(pos)
+    fn_flat = model.mesh_facenormal[f_adr : f_adr + f_num].reshape(-1)
+    has_normals = n_num > 0 and int(fn_flat.min()) >= 0 and int(fn_flat.max()) < n_num
 
     tc_adr, tc_num = int(model.mesh_texcoordadr[mid]), int(model.mesh_texcoordnum[mid])
-    ftc = model.mesh_facetexcoord[f_adr : f_adr + f_num]
-    if tc_num > 0 and int(ftc.min()) >= 0 and int(ftc.max()) < tc_num:
+    ftc_flat = model.mesh_facetexcoord[f_adr : f_adr + f_num].reshape(-1)
+    has_uvs = tc_num > 0 and int(ftc_flat.min()) >= 0 and int(ftc_flat.max()) < tc_num
+
+    if not has_normals:
+        pos = np.ascontiguousarray(verts[faces_flat], dtype=np.float32)
+        nrm = _flat_normals(pos)
+        if has_uvs:
+            tcs = model.mesh_texcoord[tc_adr : tc_adr + tc_num]
+            uv = np.ascontiguousarray(tcs[ftc_flat], dtype=np.float32)
+            uv[:, 1] = 1.0 - uv[:, 1]
+        else:
+            uv = np.zeros((len(pos), 2), dtype=np.float32)
+        return pos, nrm, uv, None
+
+    # Deduplicate shared (vertex, normal, texcoord) corners into an indexed vertex buffer.
+    tc_keys = ftc_flat if has_uvs else np.zeros_like(faces_flat)
+    keys = np.ascontiguousarray(np.column_stack((faces_flat, fn_flat, tc_keys)), dtype=np.int32)
+    key_view = keys.view(np.dtype((np.void, keys.dtype.itemsize * 3))).ravel()
+    _, first_idx, inverse = np.unique(key_view, return_index=True, return_inverse=True)
+
+    u_vi = faces_flat[first_idx]
+    u_ni = fn_flat[first_idx]
+    pos = np.ascontiguousarray(verts[u_vi], dtype=np.float32)
+    normals = model.mesh_normal[n_adr : n_adr + n_num]
+    nrm = np.ascontiguousarray(normals[u_ni], dtype=np.float32)
+    if has_uvs:
         tcs = model.mesh_texcoord[tc_adr : tc_adr + tc_num]
-        uv = np.ascontiguousarray(tcs[ftc].reshape(-1, 2), dtype=np.float32)
+        uv = np.ascontiguousarray(tcs[ftc_flat[first_idx]], dtype=np.float32)
         # MuJoCo stores mesh texcoords with V flipped (top-left origin); restore OpenGL/Three.js V-up.
         uv[:, 1] = 1.0 - uv[:, 1]
     else:
         uv = np.zeros((len(pos), 2), dtype=np.float32)
 
-    return pos, nrm, uv
+    idx_dtype = np.uint16 if len(pos) <= 65535 else np.uint32
+    return pos, nrm, uv, np.ascontiguousarray(inverse, dtype=idx_dtype)
 
 
 def _extract_flex_topology(model: mujoco.MjModel) -> list[dict[str, Any]]:
@@ -122,72 +150,140 @@ def _extract_flex_topology(model: mujoco.MjModel) -> list[dict[str, Any]]:
     return out
 
 
-def _extract_textures(model: mujoco.MjModel, tex_dir: Path) -> dict[int, str]:
-    """Write every material-referenced 2D texture in `model.tex_data` to PNG and return `{tex_id: url_path}`."""
+def _texture_array(model: mujoco.MjModel, tid: int) -> np.ndarray | None:
+    w = int(model.tex_width[tid])
+    h = int(model.tex_height[tid])
+    ch = int(model.tex_nchannel[tid])
+    adr = int(model.tex_adr[tid])
+    if w <= 0 or h <= 0 or ch not in (1, 3, 4):
+        return None
+    raw = model.tex_data[adr : adr + w * h * ch]
+    if raw.size != w * h * ch:
+        return None
+    return raw.reshape((h, w, ch)) if ch > 1 else raw.reshape((h, w))
+
+
+def _save_webp(img: Image.Image, out_path: Path, *, quality: int) -> None:
+    tmp = out_path.with_name(f".{out_path.name}.tmp")
+    img.save(tmp, format="WEBP", quality=quality, method=4)
+    tmp.replace(out_path)
+
+
+def _extract_materials_and_textures(model: mujoco.MjModel, tex_dir: Path) -> list[dict[str, Any]]:
+    """Extract PBR materials, fold constant roughness/metallic maps into scalars, and write WebP textures."""
     tex_dir.mkdir(parents=True, exist_ok=True)
-    referenced = {
-        int(tid)
-        for mid in range(model.nmat)
-        for tid in model.mat_texid[mid]
-        if 0 <= int(tid) < model.ntex
-    }
-    urls: dict[int, str] = {}
-    for tid in sorted(referenced):
-        if int(model.tex_type[tid]) != TEX_2D:
+    n_roles = model.mat_texid.shape[1]
+
+    # Identify constant-valued textures (max - min <= 2) so scalar roughness/metallic maps don't waste GPU memory.
+    const_scalars: dict[int, float] = {}
+    rgb_tids: set[int] = set()
+    needed_tids: set[int] = set()
+    for mid in range(model.nmat):
+        for role in (TEXROLE_ROUGHNESS, TEXROLE_METALLIC, TEXROLE_OCCLUSION):
+            if role < n_roles:
+                tid = int(model.mat_texid[mid, role])
+                if 0 <= tid < model.ntex and tid not in const_scalars and int(model.tex_type[tid]) == TEX_2D:
+                    arr = _texture_array(model, tid)
+                    if arr is not None and arr.size > 0 and int(arr.max()) - int(arr.min()) <= 2:
+                        const_scalars[tid] = float(arr.mean()) / 255.0
+
+    mats_raw: list[tuple[dict[str, Any], dict[str, int | None]]] = []
+    for mid in range(model.nmat):
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MATERIAL, mid) or f"mat_{mid}"
+        role_tids: dict[str, int | None] = {}
+        for key, role in PBR_TEX_ROLES:
+            tid = int(model.mat_texid[mid, role]) if role < n_roles else -1
+            role_tids[key] = tid if (0 <= tid < model.ntex and int(model.tex_type[tid]) == TEX_2D) else None
+
+        rough = float(model.mat_roughness[mid])
+        metal = float(model.mat_metallic[mid])
+
+        r_tid = role_tids["roughness_url"]
+        if r_tid is not None and r_tid in const_scalars:
+            rough = (rough if rough >= 0.0 else 1.0) * const_scalars[r_tid]
+            role_tids["roughness_url"] = None
+
+        m_tid = role_tids["metallic_url"]
+        if m_tid is not None and m_tid in const_scalars:
+            metal = (metal if metal >= 0.0 else 1.0) * const_scalars[m_tid]
+            role_tids["metallic_url"] = None
+
+        ao_tid = role_tids["ao_url"]
+        if ao_tid is not None and const_scalars.get(ao_tid, 0.0) >= 0.98:
+            role_tids["ao_url"] = None
+
+        # MuJoCo sets roughness/metallic to -1 when unspecified; use 1.0 multiplier if a map still drives it.
+        if rough < 0.0:
+            has_rough_map = role_tids["roughness_url"] is not None or role_tids["orm_url"] is not None
+            rough = 1.0 if has_rough_map else float(np.clip(1.0 - 0.7 * float(model.mat_shininess[mid]), 0.18, 0.92))
+        if metal < 0.0:
+            has_metal_map = role_tids["metallic_url"] is not None or role_tids["orm_url"] is not None
+            metal = 1.0 if has_metal_map else float(np.clip(float(model.mat_reflectance[mid]) * 0.5, 0.0, 0.5))
+
+        if role_tids["texture_url"] is not None:
+            rgb_tids.add(role_tids["texture_url"])
+        for tid in role_tids.values():
+            if tid is not None:
+                needed_tids.add(tid)
+
+        mats_raw.append((
+            {
+                "id": mid,
+                "name": name,
+                "rgba": [round(float(v), 4) for v in model.mat_rgba[mid]],
+                "roughness": round(rough, 4),
+                "metallic": round(metal, 4),
+                "emission": round(float(model.mat_emission[mid]), 4),
+                "texrepeat": [float(v) for v in model.mat_texrepeat[mid]],
+                "texuniform": bool(model.mat_texuniform[mid]),
+            },
+            role_tids,
+        ))
+
+    tex_urls: dict[int, str] = {}
+    for tid in sorted(needed_tids):
+        arr = _texture_array(model, tid)
+        if arr is None:
             continue
-        w = int(model.tex_width[tid])
-        h = int(model.tex_height[tid])
-        ch = int(model.tex_nchannel[tid])
-        adr = int(model.tex_adr[tid])
-        if w <= 0 or h <= 0 or ch not in (1, 3, 4):
-            continue
-        raw = model.tex_data[adr : adr + w * h * ch]
-        if raw.size != w * h * ch:
-            continue
-        arr = raw.reshape((h, w, ch)) if ch > 1 else raw.reshape((h, w))
-        mode = {1: "L", 3: "RGB", 4: "RGBA"}[ch]
-        img = Image.fromarray(arr, mode=mode)
+        ch = 1 if arr.ndim == 2 else arr.shape[2]
+        img = Image.fromarray(arr, mode={1: "L", 3: "RGB", 4: "RGBA"}[ch])
+        w, h = img.size
         if max(w, h) > MAX_TEX_DIM:
             scale = MAX_TEX_DIM / float(max(w, h))
             img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.LANCZOS)
-        out_path = tex_dir / f"tex_{tid}.png"
-        tmp = tex_dir / f".tex_{tid}.tmp.png"
-        img.save(tmp, format="PNG", compress_level=3)
-        tmp.replace(out_path)
-        urls[tid] = f"/api/textures/tex_{tid}.png"
-    return urls
+        fname = f"tex_{tid}.webp"
+        _save_webp(img, tex_dir / fname, quality=88 if tid in rgb_tids else 92)
+        tex_urls[tid] = f"/api/textures/{fname}"
+
+    return [
+        {**meta, **{key: (tex_urls.get(tid) if tid is not None else None) for key, tid in role_tids.items()}}
+        for meta, role_tids in mats_raw
+    ]
 
 
-def _extract_materials(model: mujoco.MjModel, tex_urls: dict[int, str]) -> list[dict[str, Any]]:
-    mats: list[dict[str, Any]] = []
-    n_roles = model.mat_texid.shape[1]
-    for mid in range(model.nmat):
-        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MATERIAL, mid) or f"mat_{mid}"
-        role_urls = {
-            key: (tex_urls.get(int(model.mat_texid[mid, role])) if role < n_roles else None)
-            for key, role in PBR_TEX_ROLES
-        }
-        rough = float(model.mat_roughness[mid])
-        metal = float(model.mat_metallic[mid])
-        # MuJoCo sets roughness/metallic to -1 when unspecified; use 1.0 multiplier if a map drives it.
-        if rough < 0.0:
-            default_rough = float(np.clip(1.0 - 0.7 * float(model.mat_shininess[mid]), 0.18, 0.92))
-            rough = 1.0 if (role_urls["roughness_url"] or role_urls["orm_url"]) else default_rough
-        if metal < 0.0:
-            default_metal = float(np.clip(float(model.mat_reflectance[mid]) * 0.5, 0.0, 0.5))
-            metal = 1.0 if (role_urls["metallic_url"] or role_urls["orm_url"]) else default_metal
-        mats.append({
-            "id": mid,
-            "name": name,
-            "rgba": [round(float(v), 4) for v in model.mat_rgba[mid]],
-            "roughness": round(rough, 4),
-            "metallic": round(metal, 4),
-            "emission": round(float(model.mat_emission[mid]), 4),
-            "texrepeat": [float(v) for v in model.mat_texrepeat[mid]],
-            "texuniform": bool(model.mat_texuniform[mid]),
-            **role_urls,
-        })
-    return mats
+def _extract_environment_cubemap(model: mujoco.MjModel, tex_dir: Path) -> list[str] | None:
+    """Extract the first MuJoCo skybox/cubemap texture into 6 WebP faces (`[+X, -X, +Y, -Y, +Z, -Z]`)."""
+    for tid in range(model.ntex):
+        if int(model.tex_type[tid]) not in TEX_CUBE_TYPES:
+            continue
+        arr = _texture_array(model, tid)
+        if arr is None or arr.ndim != 3:
+            continue
+        h, w, ch = arr.shape
+        if h != 6 * w or ch not in (3, 4):
+            continue
+        tex_dir.mkdir(parents=True, exist_ok=True)
+        mode = "RGB" if ch == 3 else "RGBA"
+        urls: list[str] = []
+        for fi in range(6):
+            face = Image.fromarray(arr[fi * w : (fi + 1) * w], mode=mode)
+            if w > ENV_FACE_DIM:
+                face = face.resize((ENV_FACE_DIM, ENV_FACE_DIM), Image.Resampling.LANCZOS)
+            fname = f"env_{tid}_{fi}.webp"
+            _save_webp(face, tex_dir / fname, quality=90)
+            urls.append(f"/api/textures/{fname}")
+        return urls
+    return None
 
 
 def _extract_lights(model: mujoco.MjModel) -> list[dict[str, Any]]:
@@ -264,10 +360,10 @@ def build_scene_pack(model: mujoco.MjModel, scene_sha256: str, cache_dir: Path) 
         )
 
     entry_dir.mkdir(parents=True, exist_ok=True)
-    tex_urls = _extract_textures(model, tex_dir)
-    materials = _extract_materials(model, tex_urls)
+    materials = _extract_materials_and_textures(model, tex_dir)
+    environment_faces = _extract_environment_cubemap(model, tex_dir)
 
-    mesh_entries: dict[str, dict[str, int]] = {}
+    mesh_entries: dict[str, dict[str, Any]] = {}
     chunks: list[bytes] = []
     offset = 0
     geoms_out: list[dict[str, Any]] = []
@@ -283,9 +379,9 @@ def build_scene_pack(model: mujoco.MjModel, scene_sha256: str, cache_dir: Path) 
             if mid >= 0:
                 mesh_key = f"m_{mid}"
                 if mesh_key not in mesh_entries:
-                    pos, nrm, uv = _extract_mesh_buffers(model, mid)
+                    pos, nrm, uv, indices = _extract_mesh_buffers(model, mid)
                     pos_b, nrm_b, uv_b = pos.tobytes(), nrm.tobytes(), uv.tobytes()
-                    mesh_entries[mesh_key] = {
+                    entry: dict[str, Any] = {
                         "verts": len(pos),
                         "pos_offset": offset,
                         "nrm_offset": offset + len(pos_b),
@@ -293,6 +389,19 @@ def build_scene_pack(model: mujoco.MjModel, scene_sha256: str, cache_dir: Path) 
                     }
                     chunks.extend([pos_b, nrm_b, uv_b])
                     offset += len(pos_b) + len(nrm_b) + len(uv_b)
+                    if indices is not None:
+                        idx_b = indices.tobytes()
+                        entry["indices_count"] = len(indices)
+                        entry["index_type"] = "u16" if indices.dtype == np.uint16 else "u32"
+                        entry["idx_offset"] = offset
+                        chunks.append(idx_b)
+                        offset += len(idx_b)
+                        # Keep every subsequent Float32Array/Uint32Array buffer 4-byte aligned.
+                        pad = (-offset) % 4
+                        if pad:
+                            chunks.append(b"\x00" * pad)
+                            offset += pad
+                    mesh_entries[mesh_key] = entry
 
         geoms_out.append({
             "gid": gid,
@@ -335,6 +444,7 @@ def build_scene_pack(model: mujoco.MjModel, scene_sha256: str, cache_dir: Path) 
         "geoms": geoms_out,
         "meshes": mesh_entries,
         "materials": materials,
+        "environment_faces": environment_faces,
         "lights": _extract_lights(model),
         "flex": _extract_flex_topology(model),
         "cameras": cameras_out,
