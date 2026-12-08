@@ -1334,3 +1334,184 @@ def mujoco_camera_world_optical_pose(data: Any, cam_id: int) -> tuple[list[float
     rot_mj = np.asarray(data.cam_xmat[cam_id], dtype=float).reshape(3, 3)
     rot_opt = rot_mj @ np.diag([1.0, -1.0, -1.0])
     return pos, mat3_to_xyzw(rot_opt.tolist())
+
+
+# --------------------------------------------------------------------------
+# Calibration Merge & Sim-over-Real Visual Parity Overlay
+# --------------------------------------------------------------------------
+
+
+def apply_calibration_to_rig(
+    rig: CameraRig,
+    camera_name: str,
+    *,
+    resolution: Sequence[int],
+    focal_px: Sequence[float],
+    principal_px: Sequence[float],
+    distortion: Sequence[float] = (),
+    reprojection_error_px: float | None = None,
+    parent_frame: str | None = None,
+    position_m: Sequence[float] | None = None,
+    orientation_xyzw: Sequence[float] | None = None,
+) -> CameraRig:
+    """Merge measured IRL intrinsics (and optional extrinsics) into `rig`, preserving role/device/pose."""
+    patch: dict[str, Any] = {
+        "enabled": True,
+        "resolution": [int(resolution[0]), int(resolution[1])],
+        "focal_px": [round(float(focal_px[0]), 4), round(float(focal_px[1]), 4)],
+        "principal_px": [round(float(principal_px[0]), 4), round(float(principal_px[1]), 4)],
+        "distortion": [round(float(c), 7) for c in distortion],
+        "calibration": "calibrated",
+    }
+    if reprojection_error_px is not None:
+        patch["reprojection_error_px"] = round(float(reprojection_error_px), 4)
+    if parent_frame is not None:
+        patch["parent_frame"] = parent_frame
+    if position_m is not None:
+        patch["pos_m"] = [round(float(v), 6) for v in position_m]
+    if orientation_xyzw is not None:
+        patch["orientation_xyzw"] = [round(float(v), 6) for v in orientation_xyzw]
+    overlay = CameraRig(version=1, replace=False, cameras={camera_name: CameraSpec.model_validate(patch)})
+    return merge_camera_rigs(rig, overlay)
+
+
+def calibrate_intrinsics_from_images(
+    image_paths: Sequence[Path],
+    *,
+    cols: int,
+    rows: int,
+    square_size_m: float,
+) -> dict[str, Any]:
+    """Solve checkerboard pinhole intrinsics and Brown-Conrady distortion via OpenCV (optional dependency)."""
+    try:
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np
+    except ImportError as error:
+        raise StartupError(
+            f"checkerboard calibration requires opencv-python (import failed: {error}); "
+            "install with `uv pip install opencv-python-headless`"
+        ) from None
+
+    if cols < 2 or rows < 2 or square_size_m <= 0.0:
+        raise StartupError("checkerboard requires cols >= 2, rows >= 2, and square_size_m > 0")
+
+    objp = np.zeros((rows * cols, 3), dtype=np.float32)
+    objp[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2) * float(square_size_m)
+    obj_points: list[Any] = []
+    img_points: list[Any] = []
+    img_size: tuple[int, int] | None = None
+    used: list[str] = []
+
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-4)
+    for path in sorted(image_paths):
+        img = cv2.imread(str(path))
+        if img is None:
+            continue
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        if img_size is None:
+            img_size = (w, h)
+        elif img_size != (w, h):
+            continue
+        found, corners = cv2.findChessboardCorners(gray, (cols, rows), None)
+        if not found:
+            continue
+        refined = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+        obj_points.append(objp)
+        img_points.append(refined)
+        used.append(path.name)
+
+    if len(used) < 3 or img_size is None:
+        raise StartupError(
+            f"detected checkerboard ({cols}x{rows} inner corners) in only {len(used)} image(s); need at least 3"
+        )
+
+    rms, k_mat, dist, _, _ = cv2.calibrateCamera(obj_points, img_points, img_size, None, None)
+    new_k, _ = cv2.getOptimalNewCameraMatrix(k_mat, dist, img_size, 0.0)
+    dist_list = [float(v) for v in dist.ravel()[:5]]
+    return {
+        "resolution": [int(img_size[0]), int(img_size[1])],
+        "focal_px": [float(k_mat[0, 0]), float(k_mat[1, 1])],
+        "principal_px": [float(k_mat[0, 2]), float(k_mat[1, 2])],
+        "undistorted_focal_px": [float(new_k[0, 0]), float(new_k[1, 1])],
+        "undistorted_principal_px": [float(new_k[0, 2]), float(new_k[1, 2])],
+        "distortion": dist_list,
+        "reprojection_error_px": float(rms),
+        "used_images": used,
+    }
+
+
+def render_sim_over_real_overlay(
+    real_image_bytes: bytes,
+    rig_folder: Path,
+    camera_name: str,
+    joint_positions: Mapping[str, float],
+    *,
+    cameras_path: Path | CameraRig | None = None,
+    scene: Path | None = None,
+    alpha: float = 0.45,
+) -> tuple[bytes, dict[str, Any]]:
+    """Render the MuJoCo rig at `joint_positions` through `camera_name` and blend edges onto a real photo.
+
+    Provides an immediate visual ground-truth check that pose, FOV, aspect crop, and principal point in
+    `cameras.toml` match physical camera pixels.
+    """
+    import io
+
+    import mujoco
+    import numpy as np
+    from PIL import Image
+
+    from .backends.mujoco import MujocoBackend
+    from .studio_host import ManualClock
+
+    with MujocoBackend(
+        ManualClock(),
+        rig_folder,
+        scene=scene,
+        cameras=cameras_path,
+        clock_mode="stepped",
+    ) as backend:
+        model = backend.studio_model()
+        with backend._stepping:
+            for jname, val in joint_positions.items():
+                jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+                if jid >= 0:
+                    backend._data.qpos[int(model.jnt_qposadr[jid])] = float(val)
+            mujoco.mj_forward(model, backend._data)
+        frames = backend.capture(camera_name)
+
+    rgb_frame = next((f for f in frames if f.image.kind == "rgb"), None)
+    if rgb_frame is None:
+        raise StartupError(f"camera {camera_name!r} returned no RGB frame")
+
+    sim_img = Image.open(io.BytesIO(rgb_frame.data)).convert("RGB")
+    real_img = Image.open(io.BytesIO(real_image_bytes)).convert("RGB")
+    if real_img.size != sim_img.size:
+        real_img = real_img.resize(sim_img.size, Image.Resampling.BILINEAR)
+
+    sim_arr = np.asarray(sim_img, dtype=np.float32)
+    real_arr = np.asarray(real_img, dtype=np.float32)
+    blend = (1.0 - alpha) * real_arr + alpha * sim_arr
+
+    # Highlight simulated geometry edges in bright cyan so alignment error is visible at a glance.
+    gray = 0.299 * sim_arr[:, :, 0] + 0.587 * sim_arr[:, :, 1] + 0.114 * sim_arr[:, :, 2]
+    gx = np.zeros_like(gray)
+    gy = np.zeros_like(gray)
+    gx[:, 1:-1] = np.abs(gray[:, 2:] - gray[:, :-2])
+    gy[1:-1, :] = np.abs(gray[2:, :] - gray[:-2, :])
+    edge = (gx + gy) > 28.0
+    blend[edge, 0] = 35.0
+    blend[edge, 1] = 240.0
+    blend[edge, 2] = 255.0
+
+    out_buf = io.BytesIO()
+    Image.fromarray(np.clip(blend, 0, 255).astype(np.uint8), mode="RGB").save(out_buf, format="JPEG", quality=92)
+    meta = {
+        "camera": camera_name,
+        "width": rgb_frame.image.width,
+        "height": rgb_frame.image.height,
+        "focal_px": rgb_frame.image.focal_px,
+        "principal_px": rgb_frame.image.principal_px,
+    }
+    return out_buf.getvalue(), meta

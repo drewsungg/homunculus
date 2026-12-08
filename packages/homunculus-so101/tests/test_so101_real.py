@@ -532,3 +532,68 @@ def test_so101_plugin_rig_passes_check_and_has_smooth_enabled_by_default(tmp_pat
     assert rig.smooth is True
     steps = check(rig_folder, tmp_path / "images")
     assert all(step.passed for step in steps), steps
+
+
+def test_so101_real_consumes_portable_cameras_toml_multi_camera(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from homunculus.cameras import CameraRig, CameraSpec, save_camera_rig
+
+    monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
+    clock = SystemClock()
+    bus = FakeSTS3215Bus()
+    cam_file = save_camera_rig(
+        CameraRig(
+            replace=True,
+            cameras={
+                "overhead": CameraSpec(
+                    role="robot",
+                    parent_frame="world",
+                    pos_m=[0.55, -0.25, 0.50],
+                    look_at_m=[0.20, 0.0, 0.05],
+                    resolution=[640, 480],
+                    preset="logitech_c920",
+                    calibration="calibrated",
+                ),
+                "wrist_cam": CameraSpec(
+                    role="robot",
+                    parent_frame="gripper",
+                    pos_m=[0.0, 0.03, 0.02],
+                    orientation_xyzw=[0.0, 0.0, 0.0, 1.0],
+                    resolution=[640, 480],
+                    focal_px=[500.0, 500.0],
+                    principal_px=[320.0, 240.0],
+                    calibration="calibrated",
+                ),
+            },
+        ),
+        tmp_path / "cameras.toml",
+    )
+    with (
+        Journal(tmp_path / "real.sqlite", "boot-so101-cams") as journal,
+        SO101RealBackend(
+            clock,
+            bus=bus,
+            camera=None,
+            camera_device=None,
+            cameras=cam_file,
+            camera_sources={
+                "overhead": FakeCamera(clock),
+                "wrist_cam": FakeCamera(clock),
+            },
+        ) as backend,
+    ):
+        runtime = Runtime("so101-real", backend, journal, boot_id="boot-so101-cams", clock=clock)
+        runtime.tick()
+        desc = runtime.describe()
+        assert {"overhead", "wrist_cam"} <= {s.id for s in desc.sensors if s.kind == "camera"}
+        assert {"world", "overhead", "wrist_cam"} <= set(desc.frames)
+        assert "cameras_sha256" in desc.revisions
+        obs = runtime.observe(["overhead", "wrist_cam"])
+        imgs = {img.sensor: img for img in obs.images}
+        assert set(imgs) == {"overhead", "wrist_cam"}
+        assert imgs["overhead"].camera_pose is not None
+        assert imgs["overhead"].camera_pose.position_m == pytest.approx([0.55, -0.25, 0.50], abs=1e-4)
+        assert imgs["wrist_cam"].camera_pose is not None
+        assert imgs["wrist_cam"].camera_pose.frame_id == "world"
+

@@ -12,10 +12,13 @@ import pytest
 from PIL import Image
 
 from homunculus import rigs
+from homunculus.backends._camera import CameraSet, UndistortCamera
 from homunculus.cameras import (
     LENS_PRESETS,
+    CameraDevice,
     CameraRig,
     CameraSpec,
+    apply_calibration_to_rig,
     apply_cameras_to_spec,
     camera_rig_from_calibration,
     dumps_camera_rig_toml,
@@ -388,3 +391,157 @@ def test_cli_cameras_commands_and_backend_flag(tmp_path: Path, capsys: pytest.Ca
     text = dumps_camera_rig_toml(CameraRig(replace=True))
     assert "version = 1" in text
     assert "replace = true" in text
+
+
+def test_camera_set_multicam_replace_and_undistortion() -> None:
+    class _StubCam:
+        def __init__(self, device: str, w: int, h: int, jpeg: bytes) -> None:
+            self.device = device
+            self.width = w
+            self.height = h
+            self._jpeg = jpeg
+
+        def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]:
+            return self._jpeg, 1.5
+
+    # Build a synthetic JPEG with a red dot offset by known radial distortion k1=-0.35
+    w, h = 160, 120
+    fx, fy, cx, cy = 140.0, 140.0, 80.0, 60.0
+    k1 = -0.35
+    # Undistorted target pixel (145, 60) -> x = (145-80)/140 = 0.4643 -> distorted inward by ~4.9 px
+    u_target = 145.0
+    x = (u_target - cx) / fx
+    xd = x * (1.0 + k1 * x * x)
+    u_dist = round(xd * fx + cx)
+    raw_arr = np.zeros((h, w, 3), dtype=np.uint8)
+    raw_arr[57:64, u_dist - 3 : u_dist + 4, 0] = 255
+    buf = io.BytesIO()
+    Image.fromarray(raw_arr, mode="RGB").save(buf, format="JPEG", quality=98)
+    distorted_jpeg = buf.getvalue()
+
+    undist = UndistortCamera(_StubCam("usb0", w, h, distorted_jpeg), [fx, fy], [cx, cy], [k1, 0.0, 0.0, 0.0, 0.0])
+    out_jpeg, _ = undist.latest()
+    out_arr = np.asarray(Image.open(io.BytesIO(out_jpeg)))
+    assert out_arr.shape == (h, w, 3)
+    red_mask = (out_arr[:, :, 0] > 120) & (out_arr[:, :, 1] < 80)
+    _, xs = np.nonzero(red_mask)
+    assert xs.size > 0
+    # After undistortion, the dot shifts outward back to the ideal pinhole column (~145 px)
+    assert float(xs.mean()) > u_dist + 2.0
+    assert float(xs.mean()) == pytest.approx(u_target, abs=1.0)
+
+    # CameraSet supports multiple cameras + replace=True hiding legacy injected cameras
+    rig = CameraRig(
+        replace=True,
+        cameras={
+            "overhead": CameraSpec(
+                role="robot",
+                parent_frame="world",
+                pos_m=[0.6, -0.3, 0.5],
+                look_at_m=[0.25, 0.0, 0.05],
+                resolution=[w, h],
+                focal_px=[fx, fy],
+                principal_px=[cx, cy],
+                distortion=[k1, 0.0, 0.0, 0.0, 0.0],
+                calibration="calibrated",
+            ),
+            "side_view": CameraSpec(
+                role="spectator",
+                parent_frame="world",
+                pos_m=[0.0, -0.8, 0.4],
+                look_at_m=[0.25, 0.0, 0.1],
+                resolution=[w, h],
+                fovy_deg=55.0,
+                calibration="nominal",
+            ),
+        },
+    )
+    with CameraSet(
+        camera_layers=[rig],
+        clock=ManualClock(),
+        clock_id="test_host",
+        world_id="w0",
+        started_host=0.0,
+        injected_sources={
+            "overhead": _StubCam("dev0", w, h, distorted_jpeg),
+            "side_view": _StubCam("dev1", w, h, distorted_jpeg),
+            "legacy_wrist": _StubCam("dev2", w, h, distorted_jpeg),
+        },
+    ) as cam_set:
+        assert set(cam_set.names) == {"overhead", "side_view"}  # legacy_wrist excluded by replace=True
+        assert cam_set.camera_frames() == ["overhead"]  # spectator is not a robot motion frame
+        infos = {s.id: s for s in cam_set.sensor_infos()}
+        assert infos["overhead"].kind == "camera"
+        assert infos["side_view"].kind == "spectator_camera"
+        frames = cam_set.capture("overhead", cam_set.transforms())
+        assert len(frames) == 1
+        assert frames[0].image.calibration == "calibrated"
+        assert frames[0].image.camera_pose is not None
+        assert frames[0].image.camera_pose.position_m == pytest.approx([0.6, -0.3, 0.5])
+
+
+def test_calibration_merge_and_sim_over_real_overlay_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("mujoco")
+    monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
+
+    base = CameraRig(
+        cameras={
+            "overhead": CameraSpec(
+                role="robot",
+                parent_frame="world",
+                pos_m=[0.7, -0.4, 0.6],
+                look_at_m=[0.3, 0.0, 0.2],
+                resolution=[320, 240],
+                fovy_deg=58.0,
+                device=CameraDevice(driver="avfoundation", source="0", fps=30),
+            )
+        }
+    )
+    updated = apply_calibration_to_rig(
+        base,
+        "overhead",
+        resolution=[320, 240],
+        focal_px=[295.4, 296.1],
+        principal_px=[164.2, 118.5],
+        distortion=[-0.12, 0.03, 0.0, 0.0, 0.0],
+        reprojection_error_px=0.31,
+    )
+    cam = updated.cameras["overhead"]
+    assert cam.calibration == "calibrated"
+    assert cam.pos_m == [0.7, -0.4, 0.6]
+    assert cam.look_at_m == [0.3, 0.0, 0.2]
+    assert cam.device is not None and cam.device.source == "0"
+    assert cam.focal_px == [295.4, 296.1]
+
+    cam_toml = save_camera_rig(updated, tmp_path / "cameras.toml")
+    real_img_path = tmp_path / "real.jpg"
+    Image.fromarray(np.full((240, 320, 3), 40, dtype=np.uint8), mode="RGB").save(real_img_path, format="JPEG")
+    out_overlay = tmp_path / "overlay.jpg"
+
+    rc = cli_main(
+        [
+            "--json",
+            "cameras",
+            "overlay",
+            "panda",
+            "--cameras",
+            str(cam_toml),
+            "--camera",
+            "overhead",
+            "--image",
+            str(real_img_path),
+            "--joints",
+            json.dumps({"joint1": 0.1}),
+            "--out",
+            str(out_overlay),
+        ]
+    )
+    assert rc == 0
+    res = json.loads(capsys.readouterr().out)
+    assert Path(res["out"]) == out_overlay.resolve()
+    assert out_overlay.is_file()
+    with Image.open(out_overlay) as overlay_img:
+        assert overlay_img.size == (320, 240)
+

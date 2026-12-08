@@ -980,3 +980,69 @@ def test_lite6_plugin_rig_wrist_proxy_and_calibrated_fk() -> None:
         data.qpos[:6] = q
         mujoco.mj_kinematics(model, data)
         assert math.dist(data.site("attachment_site").xpos, flange) < 0.001
+
+
+def test_lite6_real_consumes_portable_cameras_toml_multi_camera_and_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from homunculus.cameras import CameraRig, CameraSpec, save_camera_rig
+
+    monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
+    clock = SystemClock()
+    arm = FakeXArm(clock)
+    cam_file = save_camera_rig(
+        CameraRig(
+            replace=True,
+            cameras={
+                "overhead": CameraSpec(
+                    role="robot",
+                    parent_frame="world",
+                    pos_m=[0.6, -0.3, 0.55],
+                    look_at_m=[0.25, 0.0, 0.10],
+                    resolution=[640, 480],
+                    preset="realsense_d435i_color",
+                    calibration="calibrated",
+                ),
+                "wrist_cam": CameraSpec(
+                    role="robot",
+                    parent_frame="tcp",
+                    pos_m=[0.0, 0.04, 0.02],
+                    orientation_xyzw=[0.0, 0.0, 0.0, 1.0],
+                    resolution=[640, 480],
+                    focal_px=[520.0, 520.0],
+                    principal_px=[320.0, 240.0],
+                    calibration="calibrated",
+                ),
+            },
+        ),
+        tmp_path / "cameras.toml",
+    )
+    with (
+        Journal(tmp_path / "real.sqlite", "boot-cams") as journal,
+        Lite6RealBackend(
+            clock,
+            arm,
+            cameras=cam_file,
+            camera_sources={
+                "overhead": FakeCamera(clock),
+                "wrist_cam": FakeCamera(clock),
+            },
+        ) as backend,
+    ):
+        runtime = Runtime("lite6-real", backend, journal, boot_id="boot-cams", clock=clock)
+        runtime.tick()
+        desc = runtime.describe()
+        assert {"overhead", "wrist_cam"} <= {s.id for s in desc.sensors if s.kind == "camera"}
+        assert {"world", "overhead", "wrist_cam"} <= set(desc.frames)
+        assert "cameras_sha256" in desc.revisions
+        pose_binding = next(b for b in desc.profiles if b.profile == "tool.pose.linear/1")
+        assert {"world", "overhead", "wrist_cam"} <= set(pose_binding.limits.frames)
+
+        obs = runtime.observe(["overhead", "wrist_cam"])
+        imgs = {img.sensor: img for img in obs.images}
+        assert set(imgs) == {"overhead", "wrist_cam"}
+        assert imgs["overhead"].camera_pose is not None
+        assert imgs["overhead"].camera_pose.position_m == pytest.approx([0.6, -0.3, 0.55], abs=1e-4)
+        assert imgs["wrist_cam"].camera_pose is not None
+        assert imgs["wrist_cam"].camera_pose.frame_id == "world"
+

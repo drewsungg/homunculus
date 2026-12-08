@@ -1494,6 +1494,117 @@ def cameras_inspect(args: argparse.Namespace) -> int:
     return OK
 
 
+def cameras_calibrate(args: argparse.Namespace) -> int:
+    from .cameras import (
+        CameraRig,
+        apply_calibration_to_rig,
+        calibrate_intrinsics_from_images,
+        load_camera_rig,
+        save_camera_rig,
+    )
+
+    folder = Path(args.images_dir).expanduser().resolve()
+    if not folder.is_dir():
+        raise StartupError(f"calibration images directory not found: {folder}")
+    exts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+    paths = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in exts)
+    if not paths:
+        raise StartupError(f"no images found in {folder}")
+
+    result = calibrate_intrinsics_from_images(
+        paths,
+        cols=args.cols,
+        rows=args.rows,
+        square_size_m=args.square_mm / 1000.0,
+    )
+    out_path = Path(args.out).expanduser().resolve() if args.out else None
+    saved_path: str | None = None
+    if out_path is not None:
+        base_rig = load_camera_rig(out_path)[0] if out_path.is_file() else CameraRig()
+        updated = apply_calibration_to_rig(
+            base_rig,
+            args.camera,
+            resolution=result["resolution"],
+            focal_px=result["focal_px"],
+            principal_px=result["principal_px"],
+            distortion=result["distortion"],
+            reprojection_error_px=result["reprojection_error_px"],
+        )
+        saved_path = str(save_camera_rig(updated, out_path))
+
+    payload = {**result, "camera": args.camera, "saved": saved_path}
+    fx, fy = result["focal_px"]
+    cx, cy = result["principal_px"]
+    w, h = result["resolution"]
+    text = (
+        f"calibrated {args.camera!r} from {len(result['used_images'])}/{len(paths)} images ({w}x{h})\n"
+        f"  focal_px:     [{fx:.2f}, {fy:.2f}]\n"
+        f"  principal_px: [{cx:.2f}, {cy:.2f}]\n"
+        f"  rms_error:    {result['reprojection_error_px']:.3f} px"
+        + (f"\n  saved:        {saved_path}" if saved_path else "")
+    )
+    _emit(args, payload, text)
+    return OK
+
+
+def cameras_overlay(args: argparse.Namespace) -> int:
+    from .cameras import render_sim_over_real_overlay
+
+    folder = rigs.find(args.rig)
+    cameras_path = Path(args.cameras).expanduser().resolve() if args.cameras else None
+    scene_path = Path(args.scene).expanduser().resolve() if args.scene else None
+
+    if args.image is not None:
+        img_path = Path(args.image).expanduser().resolve()
+        if not img_path.is_file():
+            raise StartupError(f"real image file not found: {img_path}")
+        real_bytes = img_path.read_bytes()
+        joints: dict[str, float] = {}
+        if args.joints:
+            raw_j = Path(args.joints).read_text(encoding="utf-8") if Path(args.joints).is_file() else args.joints
+            try:
+                parsed = json.loads(raw_j)
+                if not isinstance(parsed, dict):
+                    raise ValueError("expected JSON object of {joint_name: value}")
+                joints = {str(k): float(v) for k, v in parsed.items()}
+            except (json.JSONDecodeError, TypeError, ValueError) as error:
+                raise UsageError(f"invalid --joints: {error}") from None
+    else:
+        store = TargetStore()
+        with RobotClient(store.get(args.target), on_change=store.save) as client:
+            obs = client.observe([args.camera])
+            rgb = next((img for img in obs.images if img.sensor == args.camera and img.kind == "rgb"), None)
+            if rgb is None:
+                raise ClientError(f"target camera {args.camera!r} returned no RGB frame")
+            _, real_bytes = client.image(rgb.handle)
+            joints = {}
+            for sample in obs.samples.values():
+                pos_map = sample.values.get("positions")
+                if isinstance(pos_map, dict):
+                    for k, v in pos_map.items():
+                        joints[str(k)] = float(v)
+
+    overlay_bytes, meta = render_sim_over_real_overlay(
+        real_bytes,
+        folder,
+        args.camera,
+        joints,
+        cameras_path=cameras_path,
+        scene=scene_path,
+        alpha=args.alpha,
+    )
+    out_path = Path(args.out).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(overlay_bytes)
+    payload = {**meta, "out": str(out_path), "joint_count": len(joints)}
+    _emit(
+        args,
+        payload,
+        f"wrote sim-over-real overlay ({meta['width']}x{meta['height']}, {len(joints)} joints) to {out_path}",
+    )
+    return OK
+
+
 def targets(args: argparse.Namespace) -> int:
     store = TargetStore()
     document = {
@@ -2078,7 +2189,7 @@ def _parser() -> argparse.ArgumentParser:
         help="save the cameras' pictures into DIR (default: $HOMUNCULUS_HOME/images, ~/.homunculus/images if unset)",
     )
 
-    cams = group("cameras", "Portable camera configs & optical presets: presets, init, inspect.")
+    cams = group("cameras", "Portable camera configs, presets, calibration & sim-real overlay.")
     command(cams, "presets", cameras_presets, "List built-in real camera sensor/lens presets and native FOVs.")
     leaf = command(cams, "init", cameras_init, "Generate a portable cameras.toml from a rig or starter template.")
     leaf.add_argument(
@@ -2096,6 +2207,26 @@ def _parser() -> argparse.ArgumentParser:
     )
     leaf = command(cams, "inspect", cameras_inspect, "Validate a cameras.toml and print resolved FOVs & intrinsics.")
     leaf.add_argument("path", metavar="PATH", help="path to cameras.toml or cameras.json")
+    leaf = command(
+        cams, "calibrate", cameras_calibrate, "Solve checkerboard pinhole intrinsics and merge into cameras.toml."
+    )
+    leaf.add_argument("images_dir", metavar="DIR", help="directory of checkerboard photos")
+    leaf.add_argument("--camera", required=True, type=_identifier, metavar="NAME", help="camera name to update")
+    leaf.add_argument("--cols", type=int, default=9, help="inner checkerboard columns (default: 9)")
+    leaf.add_argument("--rows", type=int, default=6, help="inner checkerboard rows (default: 6)")
+    leaf.add_argument("--square-mm", type=float, default=25.0, help="checkerboard square side in mm (default: 25)")
+    leaf.add_argument("--out", metavar="PATH", help="merge calibration into this cameras.toml (creates if missing)")
+    leaf = command(
+        cams, "overlay", cameras_overlay, "Blend MuJoCo robot edges onto a real camera photo to verify sim-real parity."
+    )
+    leaf.add_argument("rig", metavar="RIG", help="rig name or folder to render")
+    leaf.add_argument("--camera", required=True, type=_identifier, metavar="NAME", help="camera name in rig/cameras")
+    leaf.add_argument("--cameras", metavar="PATH", help="portable cameras.toml to apply before rendering")
+    leaf.add_argument("--scene", metavar="XML", help="optional task scene.xml")
+    leaf.add_argument("--image", metavar="PATH", help="real camera photo (omit to capture live from --target)")
+    leaf.add_argument("--joints", metavar="JSON_OR_PATH", help="joint positions JSON or file (with --image)")
+    leaf.add_argument("--alpha", type=float, default=0.45, help="sim blend weight 0..1 (default: 0.45)")
+    leaf.add_argument("--out", required=True, metavar="PATH", help="output overlay JPEG path")
 
     leaf = command(commands, "connect", connect, "Add the robots of a running service as targets.")
     leaf.add_argument("url", nargs="?", metavar="URL", help="service URL, for example http://127.0.0.1:8000")
