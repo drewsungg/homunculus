@@ -21,10 +21,30 @@ from PIL import Image
 from homunculus.cameras import camera_resolution_for_model, read_mujoco_intrinsics
 from homunculus.studio_host import STUDIO_CAMERA_SLOT_PREFIX
 
-PACKER_VERSION = "v2"
+PACKER_VERSION = "v3"
+MAX_TEX_DIM = 1024
 TEXROLE_RGB = int(mujoco.mjtTextureRole.mjTEXROLE_RGB)
+TEXROLE_OCCLUSION = int(mujoco.mjtTextureRole.mjTEXROLE_OCCLUSION)
+TEXROLE_ROUGHNESS = int(mujoco.mjtTextureRole.mjTEXROLE_ROUGHNESS)
+TEXROLE_METALLIC = int(mujoco.mjtTextureRole.mjTEXROLE_METALLIC)
+TEXROLE_NORMAL = int(mujoco.mjtTextureRole.mjTEXROLE_NORMAL)
+TEXROLE_ORM = int(mujoco.mjtTextureRole.mjTEXROLE_ORM)
+PBR_TEX_ROLES: tuple[tuple[str, int], ...] = (
+    ("texture_url", TEXROLE_RGB),
+    ("roughness_url", TEXROLE_ROUGHNESS),
+    ("metallic_url", TEXROLE_METALLIC),
+    ("normal_url", TEXROLE_NORMAL),
+    ("ao_url", TEXROLE_OCCLUSION),
+    ("orm_url", TEXROLE_ORM),
+)
 TEX_2D = int(mujoco.mjtTexture.mjTEXTURE_2D)
 GEOM_MESH = int(mujoco.mjtGeom.mjGEOM_MESH)
+LIGHT_TYPE_NAMES = {
+    int(mujoco.mjtLightType.mjLIGHT_SPOT): "spot",
+    int(mujoco.mjtLightType.mjLIGHT_DIRECTIONAL): "directional",
+    int(mujoco.mjtLightType.mjLIGHT_POINT): "point",
+    int(mujoco.mjtLightType.mjLIGHT_IMAGE): "image",
+}
 
 
 def _flat_normals(pos: np.ndarray) -> np.ndarray:
@@ -59,6 +79,8 @@ def _extract_mesh_buffers(model: mujoco.MjModel, mid: int) -> tuple[np.ndarray, 
     if tc_num > 0 and int(ftc.min()) >= 0 and int(ftc.max()) < tc_num:
         tcs = model.mesh_texcoord[tc_adr : tc_adr + tc_num]
         uv = np.ascontiguousarray(tcs[ftc].reshape(-1, 2), dtype=np.float32)
+        # MuJoCo stores mesh texcoords with V flipped (top-left origin); restore OpenGL/Three.js V-up.
+        uv[:, 1] = 1.0 - uv[:, 1]
     else:
         uv = np.zeros((len(pos), 2), dtype=np.float32)
 
@@ -101,10 +123,16 @@ def _extract_flex_topology(model: mujoco.MjModel) -> list[dict[str, Any]]:
 
 
 def _extract_textures(model: mujoco.MjModel, tex_dir: Path) -> dict[int, str]:
-    """Write every 2D texture in `model.tex_data` to PNG and return `{tex_id: url_path}`."""
+    """Write every material-referenced 2D texture in `model.tex_data` to PNG and return `{tex_id: url_path}`."""
     tex_dir.mkdir(parents=True, exist_ok=True)
+    referenced = {
+        int(tid)
+        for mid in range(model.nmat)
+        for tid in model.mat_texid[mid]
+        if 0 <= int(tid) < model.ntex
+    }
     urls: dict[int, str] = {}
-    for tid in range(model.ntex):
+    for tid in sorted(referenced):
         if int(model.tex_type[tid]) != TEX_2D:
             continue
         w = int(model.tex_width[tid])
@@ -118,9 +146,13 @@ def _extract_textures(model: mujoco.MjModel, tex_dir: Path) -> dict[int, str]:
             continue
         arr = raw.reshape((h, w, ch)) if ch > 1 else raw.reshape((h, w))
         mode = {1: "L", 3: "RGB", 4: "RGBA"}[ch]
+        img = Image.fromarray(arr, mode=mode)
+        if max(w, h) > MAX_TEX_DIM:
+            scale = MAX_TEX_DIM / float(max(w, h))
+            img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.LANCZOS)
         out_path = tex_dir / f"tex_{tid}.png"
         tmp = tex_dir / f".tex_{tid}.tmp.png"
-        Image.fromarray(arr, mode=mode).save(tmp, format="PNG")
+        img.save(tmp, format="PNG", compress_level=3)
         tmp.replace(out_path)
         urls[tid] = f"/api/textures/tex_{tid}.png"
     return urls
@@ -128,16 +160,22 @@ def _extract_textures(model: mujoco.MjModel, tex_dir: Path) -> dict[int, str]:
 
 def _extract_materials(model: mujoco.MjModel, tex_urls: dict[int, str]) -> list[dict[str, Any]]:
     mats: list[dict[str, Any]] = []
+    n_roles = model.mat_texid.shape[1]
     for mid in range(model.nmat):
         name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MATERIAL, mid) or f"mat_{mid}"
-        rgb_tid = int(model.mat_texid[mid, TEXROLE_RGB])
+        role_urls = {
+            key: (tex_urls.get(int(model.mat_texid[mid, role])) if role < n_roles else None)
+            for key, role in PBR_TEX_ROLES
+        }
         rough = float(model.mat_roughness[mid])
         metal = float(model.mat_metallic[mid])
-        # MuJoCo sets roughness/metallic to -1 when unspecified; fall back to shininess/specular defaults.
+        # MuJoCo sets roughness/metallic to -1 when unspecified; use 1.0 multiplier if a map drives it.
         if rough < 0.0:
-            rough = float(np.clip(1.0 - 0.7 * float(model.mat_shininess[mid]), 0.18, 0.92))
+            default_rough = float(np.clip(1.0 - 0.7 * float(model.mat_shininess[mid]), 0.18, 0.92))
+            rough = 1.0 if (role_urls["roughness_url"] or role_urls["orm_url"]) else default_rough
         if metal < 0.0:
-            metal = float(np.clip(float(model.mat_reflectance[mid]) * 0.5, 0.0, 0.5))
+            default_metal = float(np.clip(float(model.mat_reflectance[mid]) * 0.5, 0.0, 0.5))
+            metal = 1.0 if (role_urls["metallic_url"] or role_urls["orm_url"]) else default_metal
         mats.append({
             "id": mid,
             "name": name,
@@ -147,9 +185,27 @@ def _extract_materials(model: mujoco.MjModel, tex_urls: dict[int, str]) -> list[
             "emission": round(float(model.mat_emission[mid]), 4),
             "texrepeat": [float(v) for v in model.mat_texrepeat[mid]],
             "texuniform": bool(model.mat_texuniform[mid]),
-            "texture_url": tex_urls.get(rgb_tid),
+            **role_urls,
         })
     return mats
+
+
+def _extract_lights(model: mujoco.MjModel) -> list[dict[str, Any]]:
+    lights: list[dict[str, Any]] = []
+    for lid in range(model.nlight):
+        if not int(model.light_active[lid]):
+            continue
+        lights.append({
+            "name": mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_LIGHT, lid) or f"light_{lid}",
+            "type": LIGHT_TYPE_NAMES.get(int(model.light_type[lid]), "spot"),
+            "pos": [round(float(v), 4) for v in model.light_pos[lid]],
+            "dir": [round(float(v), 4) for v in model.light_dir[lid]],
+            "diffuse": [round(float(v), 4) for v in model.light_diffuse[lid]],
+            "ambient": [round(float(v), 4) for v in model.light_ambient[lid]],
+            "castshadow": bool(model.light_castshadow[lid]),
+            "cutoff_deg": round(float(model.light_cutoff[lid]), 2),
+        })
+    return lights
 
 
 @dataclass(frozen=True)
@@ -279,6 +335,7 @@ def build_scene_pack(model: mujoco.MjModel, scene_sha256: str, cache_dir: Path) 
         "geoms": geoms_out,
         "meshes": mesh_entries,
         "materials": materials,
+        "lights": _extract_lights(model),
         "flex": _extract_flex_topology(model),
         "cameras": cameras_out,
     }

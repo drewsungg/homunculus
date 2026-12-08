@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -65,8 +66,23 @@ smooth = true
     return pkg
 
 
-def test_catalog_aliases_and_unabsorbed_hints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
+@pytest.fixture
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolate `HOMUNCULUS_HOME` and strip any pre-activated host plugin overlays from `sys.path`."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOMUNCULUS_HOME", str(home))
+    cleaned = [
+        p
+        for p in sys.path
+        if ".homunculus/plugins" not in p.replace("\\", "/") and "/packages/homunculus-" not in p.replace("\\", "/")
+    ]
+    monkeypatch.setattr(sys, "path", cleaned)
+    importlib.invalidate_caches()
+    return home
+
+
+def test_catalog_aliases_and_unabsorbed_hints(isolated_home: Path) -> None:
+    del isolated_home
     assert "so101_real" not in BUILT_IN
     assert "lite6_real" not in BUILT_IN
 
@@ -89,10 +105,9 @@ def test_catalog_aliases_and_unabsorbed_hints(tmp_path: Path, monkeypatch: pytes
 
 
 def test_absorb_and_shed_local_plugin_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, isolated_home: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
-    orig_sys_path = list(sys.path)
+    del isolated_home
     plugin_dir = _write_dummy_plugin(tmp_path)
     try:
         # Listing catalog works before absorbing anything.
@@ -134,7 +149,6 @@ def test_absorb_and_shed_local_plugin_end_to_end(
         with pytest.raises(StartupError, match="--backend 'toy_real'"):
             load_backends("toy_real", {})
     finally:
-        sys.path[:] = orig_sys_path
         for name in list(sys.modules):
             if name == "homunculus_toy" or name.startswith("homunculus_toy."):
                 del sys.modules[name]

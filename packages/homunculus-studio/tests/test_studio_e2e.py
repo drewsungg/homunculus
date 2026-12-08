@@ -468,3 +468,67 @@ def test_studio_camera_workbench_live_edit_visibility_and_portable_export(
         assert len(frames) == 2  # RGB + aligned depth
         assert (frames[0].image.width, frames[0].image.height) == (800, 450)
         assert frames[1].image.kind == "depth"
+
+
+def test_scene_pack_extracts_pbr_maps_unflips_mesh_uvs_and_lights(tmp_path: Path) -> None:
+    import mujoco
+    import numpy as np
+    from homunculus_studio.scene_pack import build_scene_pack
+    from PIL import Image
+
+    for fname, val in (
+        ("albedo.png", (180, 120, 90)),
+        ("rough.png", (110, 110, 110)),
+        ("metal.png", (15, 15, 15)),
+        ("normal.png", (128, 128, 255)),
+    ):
+        Image.new("RGB", (16, 16), color=val).save(tmp_path / fname)
+
+    xml = f"""
+    <mujoco model="pbr_test">
+      <asset>
+        <texture name="t_rgb" type="2d" file="{tmp_path / 'albedo.png'}"/>
+        <texture name="t_rough" type="2d" file="{tmp_path / 'rough.png'}"/>
+        <texture name="t_metal" type="2d" file="{tmp_path / 'metal.png'}"/>
+        <texture name="t_norm" type="2d" file="{tmp_path / 'normal.png'}"/>
+        <material name="pbr_mat" roughness="1.0" metallic="1.0">
+          <layer texture="t_rgb" role="rgb"/>
+          <layer texture="t_rough" role="roughness"/>
+          <layer texture="t_metal" role="metallic"/>
+          <layer texture="t_norm" role="normal"/>
+        </material>
+        <mesh name="tetra"
+              vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+              texcoord="0 0.25  1 0.25  1 0.75  0 0.75"
+              face="0 1 2  0 1 3  1 2 3  0 2 3"/>
+      </asset>
+      <worldbody>
+        <light name="key_spot" pos="0 0 3" dir="0 0 -1" type="spot" cutoff="50" diffuse="0.9 0.95 1.0"/>
+        <light name="fill_dir" pos="1 1 2" dir="-1 -1 -1" type="directional" diffuse="0.5 0.5 0.6"/>
+        <geom name="quad_vis" type="mesh" mesh="tetra" material="pbr_mat" group="2"/>
+      </worldbody>
+    </mujoco>
+    """
+    model = mujoco.MjModel.from_xml_string(xml)
+    pack = build_scene_pack(model, "test_pbr_sha_0123456789", tmp_path / "cache")
+
+    mat = next(m for m in pack.scene_meta["materials"] if m["name"] == "pbr_mat")
+    assert mat["texture_url"] is not None
+    assert mat["roughness_url"] is not None
+    assert mat["metallic_url"] is not None
+    assert mat["normal_url"] is not None
+    for key in ("texture_url", "roughness_url", "metallic_url", "normal_url"):
+        fname = mat[key].rsplit("/", 1)[-1]
+        assert (pack.textures_dir / fname).is_file()
+
+    # Mesh UVs are unflipped back from MuJoCo top-left V (1 - v) to OpenGL/Three.js V-up.
+    entry = next(iter(pack.scene_meta["meshes"].values()))
+    raw = pack.meshes_bin_path.read_bytes()
+    uvs = np.frombuffer(raw, dtype=np.float32, count=entry["verts"] * 2, offset=entry["uv_offset"]).reshape(-1, 2)
+    raw_mj_v = model.mesh_texcoord[:, 1]
+    assert np.allclose(np.sort(np.unique(uvs[:, 1])), np.sort(np.unique(1.0 - raw_mj_v)), atol=1e-5)
+
+    lights = {lt["name"]: lt for lt in pack.scene_meta["lights"]}
+    assert lights["key_spot"]["type"] == "spot"
+    assert lights["key_spot"]["cutoff_deg"] == 50.0
+    assert lights["fill_dir"]["type"] == "directional"

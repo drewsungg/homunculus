@@ -76,12 +76,51 @@ const canvas = el('gl-canvas');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.1;
+renderer.toneMappingExposure = 1.15;
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0b0f17);
+
+// Procedural neutral studio/workshop IBL so PBR metals (steel, chrome, aluminum) reflect realistically
+// without requiring any external HDR file.
+function buildStudioEnvironment(glRenderer) {
+  const pmrem = new THREE.PMREMGenerator(glRenderer);
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color(0x1b2230);
+
+  const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const tempMats = [];
+  const addPanel = (pos, scale, colorHex, intensity) => {
+    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(colorHex).multiplyScalar(intensity) });
+    tempMats.push(mat);
+    const m = new THREE.Mesh(boxGeo, mat);
+    m.position.set(pos[0], pos[1], pos[2]);
+    m.scale.set(scale[0], scale[1], scale[2]);
+    envScene.add(m);
+  };
+  // Bright overhead softboxes (Z-up)
+  addPanel([-3.0, -2.5, 6.0], [3.5, 2.2, 0.2], 0xf0f6ff, 3.2);
+  addPanel([3.0, 2.5, 6.0], [3.5, 2.2, 0.2], 0xf0f6ff, 2.8);
+  addPanel([0.0, 0.0, 6.2], [4.0, 4.0, 0.2], 0xfff7ed, 2.2);
+  // Warm/cool side fill strips for crisp metallic edge definition
+  addPanel([-7.0, 0.0, 2.0], [0.2, 8.0, 3.5], 0xdbeafe, 1.5);
+  addPanel([7.0, 0.0, 2.0], [0.2, 8.0, 3.5], 0xffe8cc, 1.3);
+  addPanel([0.0, -7.0, 2.2], [8.0, 0.2, 3.0], 0xe2e8f0, 1.4);
+  addPanel([0.0, 7.0, 2.2], [8.0, 0.2, 3.0], 0xcbd5e1, 1.1);
+  // Subtle concrete floor bounce
+  addPanel([0.0, 0.0, -4.0], [16.0, 16.0, 0.2], 0x333c4a, 0.8);
+
+  const rt = pmrem.fromScene(envScene, 0.04);
+  boxGeo.dispose();
+  for (const mat of tempMats) mat.dispose();
+  pmrem.dispose();
+  return rt.texture;
+}
+
+scene.environment = buildStudioEnvironment(renderer);
+if ('environmentIntensity' in scene) scene.environmentIntensity = 0.9;
 
 const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.02, 100);
 camera.up.set(0, 0, 1);
@@ -92,15 +131,91 @@ orbit.enableDamping = true;
 orbit.dampingFactor = 0.08;
 orbit.target.set(0.25, 0.0, 0.25);
 
-scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.95));
-const dirLight = new THREE.DirectionalLight(0xffffff, 1.8);
-dirLight.position.set(2.5, -2.5, 4.5);
-dirLight.castShadow = true;
-dirLight.shadow.mapSize.set(2048, 2048);
-scene.add(dirLight);
-const fillLight = new THREE.DirectionalLight(0xbae6fd, 0.65);
-fillLight.position.set(-2.0, 2.5, 2.5);
-scene.add(fillLight);
+const sceneLightsGroup = new THREE.Group();
+scene.add(sceneLightsGroup);
+
+function rebuildSceneLights(mjLights) {
+  while (sceneLightsGroup.children.length > 0) {
+    const child = sceneLightsGroup.children[0];
+    sceneLightsGroup.remove(child);
+    if (child.target && child.target.parent === sceneLightsGroup) sceneLightsGroup.remove(child.target);
+    if (typeof child.dispose === 'function') child.dispose();
+  }
+
+  const hasImageLight = mjLights.some((l) => l.type === 'image');
+  let ambSum = 0;
+  for (const l of mjLights) {
+    ambSum += (l.ambient[0] + l.ambient[1] + l.ambient[2]) / 3;
+  }
+  const hemiIntensity = Math.min(1.35, Math.max(0.75, (hasImageLight ? 0.95 : 0.80) + ambSum * 0.45));
+  sceneLightsGroup.add(new THREE.HemisphereLight(0xe2eeff, 0x2a3342, hemiIntensity));
+  if ('environmentIntensity' in scene) {
+    scene.environmentIntensity = hasImageLight ? 1.05 : 0.85;
+  }
+
+  const realLights = mjLights.filter((l) => l.type !== 'image');
+  if (realLights.length === 0) {
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.8);
+    dirLight.position.set(2.5, -2.5, 4.5);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(2048, 2048);
+    dirLight.shadow.bias = -0.0004;
+    dirLight.shadow.normalBias = 0.02;
+    sceneLightsGroup.add(dirLight);
+    const fillLight = new THREE.DirectionalLight(0xbae6fd, 0.75);
+    fillLight.position.set(-2.0, 2.5, 2.5);
+    sceneLightsGroup.add(fillLight);
+    return;
+  }
+
+  let shadowCount = 0;
+  let localCount = 0;
+  for (const l of realLights) {
+    const [dr, dg, db] = l.diffuse;
+    const col = new THREE.Color(dr, dg, db);
+    const lum = Math.max(0.15, 0.2126 * dr + 0.7152 * dg + 0.0722 * db);
+    const [px, py, pz] = l.pos;
+    const [dx, dy, dz] = l.dir;
+
+    if (l.type === 'directional') {
+      const dl = new THREE.DirectionalLight(col, Math.max(1.2, lum * 2.2));
+      dl.position.set(px - dx * 6, py - dy * 6, Math.max(1.5, pz - dz * 6));
+      if (l.castshadow && shadowCount < 1) {
+        dl.castShadow = true;
+        dl.shadow.mapSize.set(2048, 2048);
+        dl.shadow.bias = -0.0004;
+        dl.shadow.normalBias = 0.02;
+        shadowCount += 1;
+      }
+      sceneLightsGroup.add(dl);
+    } else if (localCount < 8) {
+      localCount += 1;
+      const height = Math.max(0.8, Math.abs(pz));
+      const intensity = height < 2.2 ? lum * 6.5 : lum * (10.0 + height * 3.2);
+      if (l.type === 'spot' && l.cutoff_deg < 75) {
+        const angle = THREE.MathUtils.degToRad(Math.min(82, Math.max(25, l.cutoff_deg * 1.25)));
+        const sl = new THREE.SpotLight(col, intensity * 1.5, 18, angle, 0.65, 1.5);
+        sl.position.set(px, py, pz);
+        const target = new THREE.Object3D();
+        target.position.set(px + dx * 3.0, py + dy * 3.0, pz + dz * 3.0);
+        sceneLightsGroup.add(target);
+        sl.target = target;
+        if (l.castshadow && shadowCount < 2) {
+          sl.castShadow = true;
+          sl.shadow.mapSize.set(1024, 1024);
+          sl.shadow.bias = -0.0005;
+          sl.shadow.normalBias = 0.025;
+          shadowCount += 1;
+        }
+        sceneLightsGroup.add(sl);
+      } else {
+        const pl = new THREE.PointLight(col, intensity, 16, 1.6);
+        pl.position.set(px, py, pz);
+        sceneLightsGroup.add(pl);
+      }
+    }
+  }
+}
 
 const axesHelper = new THREE.AxesHelper(0.35);
 scene.add(axesHelper);
@@ -173,6 +288,23 @@ animate();
 // Direct MjModel Scene Loading
 // ---------------------------------------------------------------------------
 const texLoader = new THREE.TextureLoader();
+const texCache = new Map();
+
+function loadPbrTex(url, srgb, repeat) {
+  if (!url) return null;
+  const rx = repeat && repeat.length === 2 && repeat[0] ? repeat[0] : 1;
+  const ry = repeat && repeat.length === 2 && repeat[1] ? repeat[1] : 1;
+  const key = `${url}|${srgb ? 1 : 0}|${rx}|${ry}`;
+  if (texCache.has(key)) return texCache.get(key);
+  const tex = texLoader.load(url);
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(rx, ry);
+  tex.anisotropy = 4;
+  texCache.set(key, tex);
+  return tex;
+}
 
 function buildGeomMesh(g, meshesBin, sceneMeta, matById) {
   let geom = null;
@@ -208,6 +340,7 @@ function buildGeomMesh(g, meshesBin, sceneMeta, matById) {
   }
 
   let mat;
+  let castsShadow = !g.is_collider && g.gtype !== 0;
   if (g.is_collider) {
     mat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, wireframe: true, transparent: true, opacity: 0.35 });
   } else {
@@ -222,24 +355,32 @@ function buildGeomMesh(g, meshesBin, sceneMeta, matById) {
     };
     if (mSpec && mSpec.emission > 0) {
       opts.emissive = new THREE.Color(rgba[0], rgba[1], rgba[2]);
-      opts.emissiveIntensity = mSpec.emission;
+      opts.emissiveIntensity = Math.min(mSpec.emission, 3.0);
     }
-    if (mSpec && mSpec.texture_url) {
-      const tex = texLoader.load(mSpec.texture_url);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.wrapS = THREE.RepeatWrapping;
-      tex.wrapT = THREE.RepeatWrapping;
-      if (mSpec.texrepeat && mSpec.texrepeat.length === 2) {
-        tex.repeat.set(mSpec.texrepeat[0] || 1, mSpec.texrepeat[1] || 1);
+    if (mSpec) {
+      const rep = mSpec.texrepeat;
+      const mapTex = loadPbrTex(mSpec.texture_url, true, rep);
+      if (mapTex) opts.map = mapTex;
+      const ormTex = loadPbrTex(mSpec.orm_url, false, rep);
+      const roughTex = loadPbrTex(mSpec.roughness_url, false, rep) || ormTex;
+      if (roughTex) opts.roughnessMap = roughTex;
+      const metalTex = loadPbrTex(mSpec.metallic_url, false, rep) || ormTex;
+      if (metalTex) opts.metalnessMap = metalTex;
+      const normTex = loadPbrTex(mSpec.normal_url, false, rep);
+      if (normTex) opts.normalMap = normTex;
+      const aoTex = loadPbrTex(mSpec.ao_url, false, rep);
+      if (aoTex && geom.getAttribute('uv')) {
+        geom.setAttribute('uv1', geom.getAttribute('uv'));
+        opts.aoMap = aoTex;
       }
-      opts.map = tex;
     }
+    if (rgba[3] < 0.95 || (mSpec && mSpec.emission > 0.5)) castsShadow = false;
     mat = new THREE.MeshStandardMaterial(opts);
     state.allMaterials.push(mat);
   }
 
   const mesh = new THREE.Mesh(geom, mat);
-  mesh.castShadow = !g.is_collider && g.gtype !== 0;
+  mesh.castShadow = castsShadow;
   mesh.receiveShadow = !g.is_collider;
   mesh.visible = !g.is_collider;
   scene.add(mesh);
@@ -250,6 +391,7 @@ async function load3DScene() {
   const [meta, binResp] = await Promise.all([apiJson('/api/scene'), fetch('/api/meshes.bin')]);
   const meshesBin = await binResp.arrayBuffer();
   state.sceneMeta = meta;
+  rebuildSceneLights(meta.lights || []);
 
   const matById = {};
   for (const m of meta.materials || []) matById[m.id] = m;
@@ -1735,6 +1877,29 @@ window.addEventListener('keydown', (ev) => {
   else if (ev.key === 'Escape' && state.busy) el('btn-stop').click();
 });
 
+function autoFrameOrbitCamera() {
+  const markers = Object.values(state.actualMarkers);
+  const center = new THREE.Vector3(0.2, 0.0, 0.4);
+  if (markers.length > 0) {
+    center.set(0, 0, 0);
+    for (const m of markers) center.add(m.position);
+    center.divideScalar(markers.length);
+  }
+  const overview = (state.camerasData?.cameras || []).find(
+    (c) => c.role === 'spectator' && c.world_position_m && /overview/i.test(c.name)
+  );
+  if (overview) {
+    const [x, y, z] = overview.world_position_m;
+    camera.position.set(x, y, z);
+  } else if (center.z > 0.65) {
+    camera.position.set(center.x - 1.9, center.y - 1.8, center.z + 1.0);
+  } else {
+    camera.position.set(center.x + 1.0, center.y - 1.1, center.z + 0.65);
+  }
+  orbit.target.copy(center);
+  orbit.update();
+}
+
 async function boot() {
   try {
     const bootData = await apiJson('/api/bootstrap');
@@ -1754,6 +1919,7 @@ async function boot() {
     rebuildCameraFrustums();
     if (bootData.frame_b64) applyFrameBytes(bootData.frame_b64);
     syncFromObservation(bootData.observation, true);
+    if (bootData.capabilities.has_3d_scene) autoFrameOrbitCamera();
     renderDAG();
     if (state.nodes[0]) renderTaskHud(state.nodes[0]);
     refreshVisibilityHud();
