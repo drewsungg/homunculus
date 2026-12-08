@@ -1261,7 +1261,7 @@ def list_rigs(args: argparse.Namespace) -> int:
     )
     _emit(
         args,
-        {"rigs": [{"name": name, "source": source, **rig.model_dump()} for name, (rig, source) in loaded.items()]},
+        {"rigs": [{**rig.model_dump(), "name": name, "source": source} for name, (rig, source) in loaded.items()]},
         text,
     )
     return OK
@@ -1444,7 +1444,7 @@ def cameras_inspect(args: argparse.Namespace) -> int:
             rows.append((name, "disabled", "-", "-", "-", "-", "-"))
             entries.append({"name": name, "enabled": False})
             continue
-        if spec.pos_m is None and spec.around_m is None:
+        if spec.pos_m is None:
             rows.append((name, spec.role, spec.parent_frame, "(partial override)", "-", "-", "-"))
             entries.append({"name": name, "enabled": True, "partial_override": True})
             continue
@@ -1490,59 +1490,6 @@ def cameras_inspect(args: argparse.Namespace) -> int:
         "replace": rig_doc.replace,
         "cameras": entries,
     }
-    _emit(args, payload, text)
-    return OK
-
-
-def cameras_calibrate(args: argparse.Namespace) -> int:
-    from .cameras import (
-        CameraRig,
-        apply_calibration_to_rig,
-        calibrate_intrinsics_from_images,
-        load_camera_rig,
-        save_camera_rig,
-    )
-
-    folder = Path(args.images_dir).expanduser().resolve()
-    if not folder.is_dir():
-        raise StartupError(f"calibration images directory not found: {folder}")
-    exts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
-    paths = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in exts)
-    if not paths:
-        raise StartupError(f"no images found in {folder}")
-
-    result = calibrate_intrinsics_from_images(
-        paths,
-        cols=args.cols,
-        rows=args.rows,
-        square_size_m=args.square_mm / 1000.0,
-    )
-    out_path = Path(args.out).expanduser().resolve() if args.out else None
-    saved_path: str | None = None
-    if out_path is not None:
-        base_rig = load_camera_rig(out_path)[0] if out_path.is_file() else CameraRig()
-        updated = apply_calibration_to_rig(
-            base_rig,
-            args.camera,
-            resolution=result["resolution"],
-            focal_px=result["focal_px"],
-            principal_px=result["principal_px"],
-            distortion=result["distortion"],
-            reprojection_error_px=result["reprojection_error_px"],
-        )
-        saved_path = str(save_camera_rig(updated, out_path))
-
-    payload = {**result, "camera": args.camera, "saved": saved_path}
-    fx, fy = result["focal_px"]
-    cx, cy = result["principal_px"]
-    w, h = result["resolution"]
-    text = (
-        f"calibrated {args.camera!r} from {len(result['used_images'])}/{len(paths)} images ({w}x{h})\n"
-        f"  focal_px:     [{fx:.2f}, {fy:.2f}]\n"
-        f"  principal_px: [{cx:.2f}, {cy:.2f}]\n"
-        f"  rms_error:    {result['reprojection_error_px']:.3f} px"
-        + (f"\n  saved:        {saved_path}" if saved_path else "")
-    )
     _emit(args, payload, text)
     return OK
 
@@ -1657,11 +1604,6 @@ def _backend(args: argparse.Namespace) -> tuple[str, dict[str, str]]:
     options = dict(args.backend_arg)
     if len(options) < len(args.backend_arg):
         raise UsageError("give each --backend-arg KEY once")
-    cameras_arg = getattr(args, "cameras", None)
-    if cameras_arg is not None:
-        if "cameras" in options:
-            raise UsageError("give --cameras without also passing --backend-arg cameras=")
-        options["cameras"] = str(Path(os.path.abspath(Path(cameras_arg).expanduser())))
     if args.rig is None:
         return args.backend or "fake", options
     if args.backend not in (None, "mujoco") or "rig" in options:
@@ -1679,6 +1621,9 @@ def _serve_options(args: argparse.Namespace) -> list[str]:
     """
     backend, backend_options = _backend(args)
     options = ["--backend", backend, "--port", str(args.port)]
+    cameras_arg = getattr(args, "cameras", None)
+    if cameras_arg is not None:
+        options += ["--cameras", str(Path(os.path.abspath(Path(cameras_arg).expanduser())))]
     for key, value in backend_options.items():
         options += ["--backend-arg", f"{key}={value}"]
     return options
@@ -1689,11 +1634,13 @@ def serve(args: argparse.Namespace) -> int:
     from .server import serve as run_service
 
     backend, options = _backend(args)
+    cameras_path = Path(os.path.abspath(Path(args.cameras).expanduser())) if getattr(args, "cameras", None) else None
     try:
         run_service(
             backend,
             options,
             Path(os.path.abspath(Path(args.home).expanduser())) if args.home else TargetStore().home / "service",
+            cameras=cameras_path,
             host=args.host,
             port=args.port,
             log_level=args.log_level,
@@ -2189,7 +2136,7 @@ def _parser() -> argparse.ArgumentParser:
         help="save the cameras' pictures into DIR (default: $HOMUNCULUS_HOME/images, ~/.homunculus/images if unset)",
     )
 
-    cams = group("cameras", "Portable camera configs, presets, calibration & sim-real overlay.")
+    cams = group("cameras", "Portable camera configs, lens presets & sim-over-real overlay.")
     command(cams, "presets", cameras_presets, "List built-in real camera sensor/lens presets and native FOVs.")
     leaf = command(cams, "init", cameras_init, "Generate a portable cameras.toml from a rig or starter template.")
     leaf.add_argument(
@@ -2207,15 +2154,6 @@ def _parser() -> argparse.ArgumentParser:
     )
     leaf = command(cams, "inspect", cameras_inspect, "Validate a cameras.toml and print resolved FOVs & intrinsics.")
     leaf.add_argument("path", metavar="PATH", help="path to cameras.toml or cameras.json")
-    leaf = command(
-        cams, "calibrate", cameras_calibrate, "Solve checkerboard pinhole intrinsics and merge into cameras.toml."
-    )
-    leaf.add_argument("images_dir", metavar="DIR", help="directory of checkerboard photos")
-    leaf.add_argument("--camera", required=True, type=_identifier, metavar="NAME", help="camera name to update")
-    leaf.add_argument("--cols", type=int, default=9, help="inner checkerboard columns (default: 9)")
-    leaf.add_argument("--rows", type=int, default=6, help="inner checkerboard rows (default: 6)")
-    leaf.add_argument("--square-mm", type=float, default=25.0, help="checkerboard square side in mm (default: 25)")
-    leaf.add_argument("--out", metavar="PATH", help="merge calibration into this cameras.toml (creates if missing)")
     leaf = command(
         cams, "overlay", cameras_overlay, "Blend MuJoCo robot edges onto a real camera photo to verify sim-real parity."
     )

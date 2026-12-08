@@ -3,14 +3,17 @@ menagerie = "franka_emika_panda"
 model = "table.xml"
 arm = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"]
 gripper = ["finger_joint1", "finger_joint2"]
-cameras = ["wrist", "workspace"]
 tool_site = "hand"
 
+# `workspace` is defined in table.xml; declaring it here marks it as one of the robot's cameras.
+[cameras.workspace]
+role = "robot"
+
 # The Panda ships without a wrist camera. This one sits 6 cm beside the hand, looking along the fingers and
-# tilted 25 degrees toward them.
-[[mount]]
-camera = "wrist"
-body = "hand"
-pos = [0.06, 0.0, 0.02]
-quat = [0.15305, 0.69035, 0.69035, 0.15305]
-fovy = 58.0
+# tilted 25 degrees toward them (canonical optical frame: +X right, +Y down, +Z forward).
+[cameras.wrist]
+role = "robot"
+parent_frame = "hand"
+pos_m = [0.06, 0.0, 0.02]
+orientation_xyzw = [-0.153049, -0.153049, 0.690345, 0.690345]
+fovy_deg = 58.0

@@ -824,10 +824,14 @@ function syncCameraEditorPanel() {
   el('cam-cx').value = Number(cx).toFixed(1);
   el('cam-cy').value = Number(cy).toFixed(1);
 
-  const mode = el('cam-fov-mode').value;
-  if (mode === 'fovx_deg') el('cam-fov-val').value = Number(cam.fovx_deg).toFixed(1);
-  else if (mode === 'fovd_deg') el('cam-fov-val').value = Number(cam.fovd_deg).toFixed(1);
-  else el('cam-fov-val').value = Number(cam.fovy_deg).toFixed(1);
+  const isCustomPinhole = !cam.preset && (
+    cam.calibration === 'calibrated'
+    || Math.abs(fx - fy) > 0.5
+    || Math.abs(cx - w / 2) > 0.5
+    || Math.abs(cy - h / 2) > 0.5
+  );
+  el('cam-fov-mode').value = isCustomPinhole ? 'pinhole' : 'fovy_deg';
+  el('cam-fov-val').value = Number(cam.fovy_deg).toFixed(1);
   updateCameraOpticsVisibility();
   el('cam-optics-badge').textContent = `${cam.fovx_deg}x${cam.fovy_deg} (D ${cam.fovd_deg}) deg`;
 }
@@ -867,7 +871,7 @@ function buildCameraSpecFromInputs() {
       spec.focal_px = [parseFloat(el('cam-fx').value) || 520, parseFloat(el('cam-fy').value) || 520];
       spec.principal_px = [parseFloat(el('cam-cx').value) || w / 2, parseFloat(el('cam-cy').value) || h / 2];
     } else {
-      spec[mode] = Math.min(175, Math.max(5, parseFloat(el('cam-fov-val').value) || 58));
+      spec.fovy_deg = Math.min(175, Math.max(5, parseFloat(el('cam-fov-val').value) || 58));
     }
   }
   return spec;
@@ -1257,12 +1261,12 @@ async function executeAction(action, label = '') {
         const ev = JSON.parse(line);
         if (ev.type === 'frame') {
           if (ev.frame_b64) applyFrameBytes(ev.frame_b64);
-          syncFromObservation({ execution_time_s: ev.sim_time_s, samples: ev.samples }, false);
+          syncFromObservation({ sim_time_s: ev.sim_time_s, samples: ev.samples }, false);
         } else if (ev.type === 'done') {
           if (ev.frame_b64) applyFrameBytes(ev.frame_b64);
           state.nodes.push(ev.node);
           state.activeNodeId = ev.node.node_id;
-          syncFromObservation({ execution_time_s: ev.node.sim_time_s, samples: ev.node.samples }, true);
+          syncFromObservation({ sim_time_s: ev.node.sim_time_s, samples: ev.node.samples }, true);
           renderDAG();
           renderTaskHud(ev.node);
           const gState = ev.goal ? ev.goal.state : 'done';

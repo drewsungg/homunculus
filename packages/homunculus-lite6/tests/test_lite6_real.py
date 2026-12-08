@@ -25,7 +25,8 @@ from homunculus_lite6.backend import (
 from PIL import Image
 
 from homunculus import rigs
-from homunculus.backends._camera import FFmpegCamera, ffmpeg_camera_command
+from homunculus.backends._camera import CameraSet, FFmpegCamera, ffmpeg_camera_command
+from homunculus.cameras import CameraRig, CameraSpec, camera_rig_from_calibration
 from homunculus.cli import main as cli_main
 from homunculus.client import TargetStore
 from homunculus.journal import Journal
@@ -256,12 +257,21 @@ def _finished(runtime: Runtime, goal_id: str) -> Callable[[], bool]:
 def test_startup_describe_observe_and_shutdown_never_write_to_the_controller(tmp_path: Path) -> None:
     clock = ManualClock()
     arm = FakeXArm(clock)
+    uncal_rig = CameraRig(cameras={"wrist_cam": CameraSpec(role="robot", calibration="uncalibrated")})
     with (
         Journal(tmp_path / "j.sqlite", "boot") as journal,
-        Lite6RealBackend(clock, arm, camera=FakeCamera(clock)) as backend,
+        Lite6RealBackend(clock, arm) as backend,
+        CameraSet(
+            camera_layers=[uncal_rig],
+            clock=clock,
+            clock_id="lite6_host",
+            world_id="w0",
+            started_host=clock.now(),
+            injected_sources={"wrist_cam": FakeCamera(clock)},
+        ) as cam_set,
     ):
         assert backend.reports_goal_samples is False
-        with Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock) as runtime:
+        with Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock, cameras=cam_set) as runtime:
             description = runtime.describe()
             assert {b.profile for b in description.profiles} == {
                 "joints.smooth/1",
@@ -822,17 +832,15 @@ def test_teardown_stops_an_enabled_arm_before_disconnecting(caplog: pytest.LogCa
 
 def test_out_of_range_args_and_missing_sdk_fail_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(StartupError, match="max_joint_speed=9 is out of range"):
-        lite6_real.robots(camera="none", max_joint_speed="9")
+        lite6_real.robots(max_joint_speed="9")
     with pytest.raises(StartupError, match="must be a number"):
-        lite6_real.robots(camera="none", max_tcp_speed="fast")
-    with pytest.raises(StartupError, match="camera_rotate=45 must be 0, 90, 180 or 270"):
-        lite6_real.robots(camera="none", camera_rotate="45")
+        lite6_real.robots(max_tcp_speed="fast")
     with pytest.raises(StartupError, match="gripper='vacuum'"):
-        lite6_real.robots(camera="none", gripper="vacuum")
+        lite6_real.robots(gripper="vacuum")
     monkeypatch.setitem(sys.modules, "xarm", None)
     monkeypatch.setitem(sys.modules, "xarm.wrapper", None)
     with pytest.raises(StartupError, match=r"\[lite6\] extra|xarm-python-sdk|absorb lite6"):
-        lite6_real.robots(camera="none")
+        lite6_real.robots()
     assert "lite6_real" not in BUILT_IN
 
 
@@ -859,9 +867,17 @@ def test_calibration_narrows_ranges_and_grounds_a_tcp_mounted_camera(tmp_path: P
     path.write_text(cal.model_dump_json(), encoding="utf-8")
     with (
         Journal(tmp_path / "j.sqlite", "boot") as journal,
-        Lite6RealBackend(clock, FakeXArm(clock), camera=FakeCamera(clock), calibration_path=path) as backend,
+        Lite6RealBackend(clock, FakeXArm(clock), calibration_path=path) as backend,
+        CameraSet(
+            camera_layers=[camera_rig_from_calibration(cal)],
+            clock=clock,
+            clock_id="lite6_host",
+            world_id="w0",
+            started_host=clock.now(),
+            injected_sources={"wrist_cam": FakeCamera(clock)},
+        ) as cam_set,
     ):
-        runtime = Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock)
+        runtime = Runtime("lite6-real", backend, journal, boot_id="boot", clock=clock, cameras=cam_set)
         description = runtime.describe()
         assert "calibration_sha256" in description.revisions
         smooth = next(b for b in description.profiles if b.profile == "joints.smooth/1")
@@ -956,12 +972,12 @@ def test_cli_goal_joints_through_the_service(
 
 def test_lite6_plugin_rig_wrist_proxy_and_calibrated_fk() -> None:
     mujoco = pytest.importorskip("mujoco")
-    from homunculus.backends.mujoco import _compile
+    from homunculus.backends.mujoco import compile_rig
 
     folder = Path(lite6_real.__file__).parent / "rigs" / "lite6"
     rig = rigs.load(folder)
     assert rig.smooth is True
-    model, _ = _compile(folder, rig)
+    model, _, _, _ = compile_rig(folder, rig)
     data = mujoco.MjData(model)
     wrist = {model.body("link4").id, model.body("link6").id}
     data.qpos[model.joint("joint6").qposadr[0]] = -4.379485
@@ -982,10 +998,10 @@ def test_lite6_plugin_rig_wrist_proxy_and_calibrated_fk() -> None:
         assert math.dist(data.site("attachment_site").xpos, flange) < 0.001
 
 
-def test_lite6_real_consumes_portable_cameras_toml_multi_camera_and_frames(
+def test_runtime_attaches_portable_cameras_toml_to_lite6_real(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from homunculus.cameras import CameraRig, CameraSpec, save_camera_rig
+    from homunculus.cameras import load_camera_rig, save_camera_rig
 
     monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
     clock = SystemClock()
@@ -1017,24 +1033,26 @@ def test_lite6_real_consumes_portable_cameras_toml_multi_camera_and_frames(
         ),
         tmp_path / "cameras.toml",
     )
+    loaded_rig, sha = load_camera_rig(cam_file)
     with (
         Journal(tmp_path / "real.sqlite", "boot-cams") as journal,
-        Lite6RealBackend(
-            clock,
-            arm,
-            cameras=cam_file,
-            camera_sources={
-                "overhead": FakeCamera(clock),
-                "wrist_cam": FakeCamera(clock),
-            },
-        ) as backend,
+        Lite6RealBackend(clock, arm) as backend,
+        CameraSet(
+            camera_layers=[loaded_rig],
+            clock=clock,
+            clock_id="lite6_host",
+            world_id="w0",
+            started_host=clock.now(),
+            injected_sources={"overhead": FakeCamera(clock), "wrist_cam": FakeCamera(clock)},
+            cameras_sha=sha,
+        ) as cam_set,
     ):
-        runtime = Runtime("lite6-real", backend, journal, boot_id="boot-cams", clock=clock)
+        runtime = Runtime("lite6-real", backend, journal, boot_id="boot-cams", clock=clock, cameras=cam_set)
         runtime.tick()
         desc = runtime.describe()
         assert {"overhead", "wrist_cam"} <= {s.id for s in desc.sensors if s.kind == "camera"}
         assert {"world", "overhead", "wrist_cam"} <= set(desc.frames)
-        assert "cameras_sha256" in desc.revisions
+        assert desc.revisions["cameras_sha256"] == sha
         pose_binding = next(b for b in desc.profiles if b.profile == "tool.pose.linear/1")
         assert {"world", "overhead", "wrist_cam"} <= set(pose_binding.limits.frames)
 

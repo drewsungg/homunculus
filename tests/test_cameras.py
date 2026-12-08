@@ -1,4 +1,4 @@
-"""Tests for portable `homunculus.cameras` config, pinhole optics, MuJoCo rendering parity, visibility, and CLI."""
+"""Tests for portable `homunculus.cameras` config, pinhole optics, MuJoCo parity, Runtime attachment, and CLI."""
 
 from __future__ import annotations
 
@@ -13,15 +13,16 @@ from PIL import Image
 
 from homunculus import rigs
 from homunculus.backends._camera import CameraSet, UndistortCamera
+from homunculus.backends.fake import FakeBackend
 from homunculus.cameras import (
     LENS_PRESETS,
     CameraDevice,
     CameraRig,
     CameraSpec,
-    apply_calibration_to_rig,
     apply_cameras_to_spec,
     camera_rig_from_calibration,
     dumps_camera_rig_toml,
+    euler_xyz_deg_to_xyzw,
     frustum_corners_optical,
     load_camera_rig,
     look_at_optical_xyzw,
@@ -33,7 +34,7 @@ from homunculus.cameras import (
     save_camera_rig,
     transform_intrinsics,
 )
-from homunculus.cli import _backend, _parser
+from homunculus.cli import _parser, _serve_options
 from homunculus.cli import main as cli_main
 from homunculus.journal import Journal
 from homunculus.kinematics import project, resolve_transform, rotate_vec
@@ -60,10 +61,10 @@ def test_preset_aspect_crop_and_fov_math() -> None:
     assert c920_4_3.fovx_deg < 57.0
     assert c920_4_3.fovx_deg == pytest.approx(55.78, abs=0.2)
 
-    # Diagonal FOV round-trip
-    diag_spec = CameraSpec(pos_m=[0, 0, 1], resolution=[800, 600], fovd_deg=90.0)
-    intr = resolve_intrinsics(diag_spec)
-    assert intr.fovd_deg == pytest.approx(90.0, abs=0.05)
+    # Vertical FOV round-trip
+    fovy_spec = CameraSpec(pos_m=[0, 0, 1], resolution=[800, 600], fovy_deg=60.0)
+    intr = resolve_intrinsics(fovy_spec)
+    assert intr.fovy_deg == pytest.approx(60.0, abs=0.05)
     assert intr.fx == pytest.approx(intr.fy, rel=1e-6)
 
 
@@ -74,6 +75,10 @@ def test_pose_conversions_and_intrinsics_transforms() -> None:
     q_back = mujoco_wxyz_to_optical_xyzw(q_mj)
     dot = abs(sum(a * b for a, b in zip(q_opt, q_back, strict=True)))
     assert dot == pytest.approx(1.0, abs=1e-6)
+
+    # Euler XYZ orientation check (180 deg around X flips +Z -> -Z)
+    q_flip = euler_xyz_deg_to_xyzw([180.0, 0.0, 0.0])
+    assert rotate_vec(q_flip, [0.0, 0.0, 1.0]) == pytest.approx([0.0, 0.0, -1.0], abs=1e-6)
 
     # Look-at straight down singularity fallback does not produce NaN
     q_down = look_at_optical_xyzw([0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
@@ -88,7 +93,6 @@ def test_pose_conversions_and_intrinsics_transforms() -> None:
     assert (w2, h2) == (440, 640)
     assert f2 == [520.0, 500.0]
     assert c2 == [440.0 - 210.0, 340.0]
-    # Check ray consistency: (u2 - cx2)/fx2 == -(v0 - cy)/fy and (v2 - cy2)/fy2 == (u0 - cx)/fx
     u2, v2 = 440.0 - v0, u0
     assert (u2 - c2[0]) / f2[0] == pytest.approx(-(v0 - cy) / fy, abs=1e-9)
     assert (v2 - c2[1]) / f2[1] == pytest.approx((u0 - cx) / fx, abs=1e-9)
@@ -99,7 +103,6 @@ def test_pose_conversions_and_intrinsics_transforms() -> None:
     )
     near_pts, far_pts = frustum_corners_optical(intr, near_m=0.2, far_m=1.0)
     assert len(near_pts) == 4 and len(far_pts) == 4
-    # Top-left corner (u=0, v=0) projects back to (0, 0)
     tl = far_pts[0]
     assert intr.fx * tl[0] / tl[2] + intr.cx == pytest.approx(0.0, abs=1e-6)
     assert intr.fy * tl[1] / tl[2] + intr.cy == pytest.approx(0.0, abs=1e-6)
@@ -120,12 +123,10 @@ def test_merge_override_disable_replace_and_toml_roundtrip(tmp_path: Path) -> No
             "wrist": CameraSpec(fovy_deg=72.0, depth=True),
             # Disable default workspace camera
             "workspace": CameraSpec(enabled=False),
-            # Add brand-new spherical tripod camera
+            # Add brand-new tripod camera using look_at_m + preset
             "tripod": CameraSpec(
-                around_m=[0.3, 0.0, 0.1],
-                distance_m=0.75,
-                azimuth_deg=-35.0,
-                elevation_deg=35.0,
+                pos_m=[0.85, -0.40, 0.55],
+                look_at_m=[0.3, 0.0, 0.1],
                 preset="realsense_d435i_color",
                 resolution=[960, 720],
             ),
@@ -160,7 +161,7 @@ def test_merge_override_disable_replace_and_toml_roundtrip(tmp_path: Path) -> No
     assert reloaded.cameras["wrist"].fovy_deg == 72.0
     assert reloaded.cameras["tripod"].preset == "realsense_d435i_color"
 
-    # Legacy RobotCalibration bridge
+    # Explicit RobotCalibration bridge
     cal = RobotCalibration(
         cameras={
             "wrist_cam": CameraCalibration(
@@ -183,8 +184,6 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
     from homunculus.backends.mujoco import MujocoBackend
 
     monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
-
-    # Create a custom scene with a bright red marker sphere and an optional occluding pillar.
     scene_xml = tmp_path / "optics_scene.xml"
     scene_xml.write_text(
         """<mujoco model="optics_test">
@@ -203,7 +202,6 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
         encoding="utf-8",
     )
 
-    # 2-line custom fork API test: apply_cameras_to_spec directly on a standalone MjSpec
     cam_rig = CameraRig(
         replace=True,
         cameras={
@@ -211,7 +209,6 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
                 role="robot",
                 parent_frame="world",
                 pos_m=[0.0, 0.0, 0.0],
-                # Identity optical orientation: +X right, +Y down, +Z forward
                 orientation_xyzw=[0.0, 0.0, 0.0, 1.0],
                 resolution=[800, 450],
                 focal_px=[610.0, 650.0],
@@ -226,7 +223,7 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
                 pos_m=[0.90, 0.0, 0.70],
                 look_at_m=[0.15, -0.09, 0.70],
                 resolution=[320, 240],
-                fovd_deg=75.0,
+                fovy_deg=55.0,
                 depth=False,
             ),
         },
@@ -238,7 +235,6 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
     assert model.vis.global_.offwidth >= 800
     assert model.vis.global_.offheight >= 450
 
-    # Full MujocoBackend + Runtime test with --cameras file (replace=true)
     cam_file = save_camera_rig(cam_rig, tmp_path / "cameras.toml")
     clock = ManualClock()
     with (
@@ -246,7 +242,7 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
             clock,
             rigs.find("panda"),
             scene=scene_xml,
-            mount_pos=[-1.0, 0.0, 0.0],  # move robot clear of optical test target
+            mount_pos=[-1.0, 0.0, 0.0],
             cameras=cam_file,
             clock_mode="stepped",
             authoring=True,
@@ -258,8 +254,7 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
         desc = rt.describe()
         cam_sensors = {s.id: s for s in desc.sensors if s.kind == "camera"}
         assert set(cam_sensors) == {"pinhole_hd", "blocked_cam"}
-        assert "pinhole_hd" in desc.frames
-        assert "blocked_cam" in desc.frames
+        assert {"pinhole_hd", "blocked_cam"} <= set(desc.frames)
 
         obs = rt.observe(["pinhole_hd", "blocked_cam"])
         hd_rgb = next(img for img in obs.images if img.sensor == "pinhole_hd" and img.kind == "rgb")
@@ -273,7 +268,7 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
         assert hd_rgb.principal_px == pytest.approx([435.0, 195.0], abs=1e-3)
         assert (lo_rgb.width, lo_rgb.height) == (320, 240)
 
-        # Verify rendered red sphere centroid matches homunculus.kinematics.project() to < 1.0 px!
+        # Rendered red sphere centroid matches homunculus.kinematics.project() to < 1.2 px.
         _, jpeg_bytes = rt.image(hd_rgb.handle)
         rgb_arr = np.asarray(Image.open(io.BytesIO(jpeg_bytes)))
         assert rgb_arr.shape == (450, 800, 3)
@@ -286,15 +281,13 @@ def test_mujoco_subpixel_pinhole_multires_depth_and_occlusion(tmp_path: Path, mo
         assert abs(v_meas - v_exp) < 1.2
         assert z_exp == pytest.approx(0.70, abs=1e-4)
 
-        # Verify aligned metric float32 depth at centroid matches true optical Z (~0.68 m front face of r=0.02 sphere)
+        # Aligned metric float32 depth matches front surface (~0.68 m for r=0.02 sphere at z=0.70 m).
         _, depth_bytes = rt.image(hd_depth.handle)
         depth_arr = np.load(io.BytesIO(depth_bytes), allow_pickle=False)
-        assert depth_arr.shape == (450, 800)
-        assert depth_arr.dtype == np.float32
-        z_meas = float(depth_arr[round(v_meas), round(u_meas)])
-        assert z_meas == pytest.approx(0.68, abs=0.025)
+        assert depth_arr.shape == (450, 800) and depth_arr.dtype == np.float32
+        assert float(depth_arr[round(v_meas), round(u_meas)]) == pytest.approx(0.68, abs=0.025)
 
-        # Verify raycast visibility & occlusion check: clear in pinhole_hd, occluded by blocker_wall in blocked_cam!
+        # Raycast visibility & occlusion check.
         vis = {r["camera"]: r for r in backend.studio_check_visibility([0.15, -0.09, 0.70])}
         assert vis["pinhole_hd"]["visible"] is True
         assert vis["pinhole_hd"]["occluded"] is False
@@ -318,8 +311,7 @@ def test_camera_frame_cartesian_delta_move(tmp_path: Path, monkeypatch: pytest.M
         rt.tick()
         desc = rt.describe()
         pose_binding = next(b for b in desc.profiles if b.profile == "tool.pose.linear/1")
-        assert "workspace" in pose_binding.limits.frames
-        assert "wrist" in pose_binding.limits.frames
+        assert {"workspace", "wrist"} <= set(pose_binding.limits.frames)
 
         client = Principal("test")
         sess = rt.open_session(client, SessionOpen(request_id="s1", context_id=desc.context_id))
@@ -327,7 +319,6 @@ def test_camera_frame_cartesian_delta_move(tmp_path: Path, monkeypatch: pytest.M
         start_tool = before.samples["arm"].values["tool"]["position_m"]
         cam_tf, _ = resolve_transform(before.transforms, "workspace", "world")
 
-        # Move +0.04 m along `workspace` camera's optical +X (right in image)
         delta_cam = [0.04, 0.0, 0.0]
         expected_world_dp = rotate_vec(cam_tf.orientation_xyzw, delta_cam)
 
@@ -351,14 +342,13 @@ def test_camera_frame_cartesian_delta_move(tmp_path: Path, monkeypatch: pytest.M
             rt.tick()
             if rt.goal(goal_ref.goal_id).state in TERMINAL_GOAL_STATES:
                 break
-        goal = rt.goal(goal_ref.goal_id)
-        assert goal.state == "succeeded"
+        assert rt.goal(goal_ref.goal_id).state == "succeeded"
         end_tool = rt.observe().samples["arm"].values["tool"]["position_m"]
         actual_dp = [e - s for e, s in zip(end_tool, start_tool, strict=True)]
         assert actual_dp == pytest.approx(expected_world_dp, abs=0.015)
 
 
-def test_cli_cameras_commands_and_backend_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_cameras_commands_and_serve_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli_main(["--json", "cameras", "presets"]) == 0
     presets = json.loads(capsys.readouterr().out)
     assert any(p["name"] == "realsense_d435i_color" for p in presets)
@@ -376,43 +366,35 @@ def test_cli_cameras_commands_and_backend_flag(tmp_path: Path, capsys: pytest.Ca
     assert inspected["cameras"][0]["name"] == "overhead"
     assert inspected["cameras"][0]["depth"] is True
 
-    # --cameras flag on serve forwards cameras=... to backend options
-    args = _parser().parse_args(["serve", "panda", "--cameras", str(out_toml)])
-    backend_name, opts = _backend(args)
-    assert backend_name == "mujoco"
-    assert opts["rig"] == "panda"
-    assert opts["cameras"] == str(out_toml.resolve())
+    # --cameras forwards at top level of `serve`, never stuffed into motor backend kwargs.
+    args = _parser().parse_args(["demo", "start", "panda", "--cameras", str(out_toml)])
+    serve_opts = _serve_options(args)
+    assert "--cameras" in serve_opts
+    assert serve_opts[serve_opts.index("--cameras") + 1] == str(out_toml.resolve())
+    assert not any(tok.startswith("cameras=") for tok in serve_opts)
 
-    # Invalid file raises StartupError cleanly
     with pytest.raises(StartupError, match="camera config file not found"):
         load_camera_rig(tmp_path / "missing.toml")
 
-    # TOML dump contains clean version header
     text = dumps_camera_rig_toml(CameraRig(replace=True))
-    assert "version = 1" in text
-    assert "replace = true" in text
+    assert "version = 1" in text and "replace = true" in text
 
 
-def test_camera_set_multicam_replace_and_undistortion() -> None:
+def test_runtime_camera_attachment_undistortion_and_parent_frame_validation(tmp_path: Path) -> None:
     class _StubCam:
         def __init__(self, device: str, w: int, h: int, jpeg: bytes) -> None:
-            self.device = device
-            self.width = w
-            self.height = h
-            self._jpeg = jpeg
+            self.device, self.width, self.height, self._jpeg = device, w, h, jpeg
 
         def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]:
             return self._jpeg, 1.5
 
-    # Build a synthetic JPEG with a red dot offset by known radial distortion k1=-0.35
+    # Synthetic JPEG with known radial distortion k1=-0.35
     w, h = 160, 120
     fx, fy, cx, cy = 140.0, 140.0, 80.0, 60.0
     k1 = -0.35
-    # Undistorted target pixel (145, 60) -> x = (145-80)/140 = 0.4643 -> distorted inward by ~4.9 px
     u_target = 145.0
     x = (u_target - cx) / fx
-    xd = x * (1.0 + k1 * x * x)
-    u_dist = round(xd * fx + cx)
+    u_dist = round((x * (1.0 + k1 * x * x)) * fx + cx)
     raw_arr = np.zeros((h, w, 3), dtype=np.uint8)
     raw_arr[57:64, u_dist - 3 : u_dist + 4, 0] = 255
     buf = io.BytesIO()
@@ -420,17 +402,13 @@ def test_camera_set_multicam_replace_and_undistortion() -> None:
     distorted_jpeg = buf.getvalue()
 
     undist = UndistortCamera(_StubCam("usb0", w, h, distorted_jpeg), [fx, fy], [cx, cy], [k1, 0.0, 0.0, 0.0, 0.0])
-    out_jpeg, _ = undist.latest()
-    out_arr = np.asarray(Image.open(io.BytesIO(out_jpeg)))
-    assert out_arr.shape == (h, w, 3)
-    red_mask = (out_arr[:, :, 0] > 120) & (out_arr[:, :, 1] < 80)
-    _, xs = np.nonzero(red_mask)
-    assert xs.size > 0
-    # After undistortion, the dot shifts outward back to the ideal pinhole column (~145 px)
-    assert float(xs.mean()) > u_dist + 2.0
-    assert float(xs.mean()) == pytest.approx(u_target, abs=1.0)
+    assert undist.focal_px == [fx, fy]
+    assert undist.principal_px == [cx, cy]
+    out_arr = np.asarray(Image.open(io.BytesIO(undist.latest()[0])))
+    _, xs = np.nonzero((out_arr[:, :, 0] > 120) & (out_arr[:, :, 1] < 80))
+    assert xs.size > 0 and float(xs.mean()) == pytest.approx(u_target, abs=1.0)
 
-    # CameraSet supports multiple cameras + replace=True hiding legacy injected cameras
+    # Core Runtime attaches cameras to ANY motor backend (zero camera code in FakeBackend).
     rig = CameraRig(
         replace=True,
         cameras={
@@ -445,6 +423,7 @@ def test_camera_set_multicam_replace_and_undistortion() -> None:
                 distortion=[k1, 0.0, 0.0, 0.0, 0.0],
                 calibration="calibrated",
             ),
+            "raw_usb": CameraSpec(role="robot", calibration="uncalibrated"),
             "side_view": CameraSpec(
                 role="spectator",
                 parent_frame="world",
@@ -452,70 +431,91 @@ def test_camera_set_multicam_replace_and_undistortion() -> None:
                 look_at_m=[0.25, 0.0, 0.1],
                 resolution=[w, h],
                 fovy_deg=55.0,
-                calibration="nominal",
             ),
         },
     )
-    with CameraSet(
-        camera_layers=[rig],
-        clock=ManualClock(),
-        clock_id="test_host",
-        world_id="w0",
-        started_host=0.0,
-        injected_sources={
-            "overhead": _StubCam("dev0", w, h, distorted_jpeg),
-            "side_view": _StubCam("dev1", w, h, distorted_jpeg),
-            "legacy_wrist": _StubCam("dev2", w, h, distorted_jpeg),
-        },
-    ) as cam_set:
-        assert set(cam_set.names) == {"overhead", "side_view"}  # legacy_wrist excluded by replace=True
-        assert cam_set.camera_frames() == ["overhead"]  # spectator is not a robot motion frame
-        infos = {s.id: s for s in cam_set.sensor_infos()}
-        assert infos["overhead"].kind == "camera"
-        assert infos["side_view"].kind == "spectator_camera"
-        frames = cam_set.capture("overhead", cam_set.transforms())
-        assert len(frames) == 1
-        assert frames[0].image.calibration == "calibrated"
-        assert frames[0].image.camera_pose is not None
-        assert frames[0].image.camera_pose.position_m == pytest.approx([0.6, -0.3, 0.5])
+    clock = ManualClock()
+    with (
+        Journal(tmp_path / "j.sqlite", "boot-att") as journal,
+        FakeBackend("arm", clock) as backend,
+        CameraSet(
+            camera_layers=[rig],
+            clock=clock,
+            clock_id="fake_execution",
+            world_id="w0",
+            started_host=0.0,
+            injected_sources={
+                "overhead": _StubCam("dev0", w, h, distorted_jpeg),
+                "raw_usb": _StubCam("dev1", w, h, distorted_jpeg),
+                "side_view": _StubCam("dev2", w, h, distorted_jpeg),
+            },
+            cameras_sha="abc123456789",
+        ) as cam_set,
+    ):
+        rt = Runtime("fake-arm", backend, journal, boot_id="boot-att", clock=clock, cameras=cam_set)
+        desc = rt.describe()
+        sensors = {s.id: s for s in desc.sensors}
+        assert sensors["overhead"].kind == "camera"
+        assert sensors["raw_usb"].kind == "camera"
+        assert sensors["side_view"].kind == "spectator_camera"
+        assert "overhead" in desc.frames and "raw_usb" not in desc.frames
+        assert desc.revisions["cameras_sha256"] == "abc123456789"
+
+        obs = rt.observe(["overhead", "raw_usb"])
+        imgs = {img.sensor: img for img in obs.images}
+        assert imgs["overhead"].calibration == "calibrated"
+        assert imgs["overhead"].camera_pose is not None
+        assert imgs["overhead"].camera_pose.position_m == pytest.approx([0.6, -0.3, 0.5])
+        assert imgs["raw_usb"].calibration == "uncalibrated"
+        assert imgs["raw_usb"].camera_pose is None
+
+        # Spectator camera serves live video frames through Runtime.video_frame().
+        assert rt.video_frame("side_view").image.kind == "rgb"
+
+    # Mounting on an unknown parent frame fails fast at Runtime startup.
+    bad_rig = CameraRig(
+        cameras={"bad": CameraSpec(parent_frame="nonexistent_link", pos_m=[0.0, 0.0, 0.1], fovy_deg=60.0)}
+    )
+    with (
+        Journal(tmp_path / "j2.sqlite", "boot-bad") as journal,
+        FakeBackend("arm", clock) as backend,
+        CameraSet(
+            camera_layers=[bad_rig],
+            clock=clock,
+            clock_id="fake_execution",
+            world_id="w0",
+            started_host=0.0,
+            injected_sources={"bad": _StubCam("dev0", w, h, distorted_jpeg)},
+        ) as bad_set,
+        pytest.raises(StartupError, match="nonexistent_link"),
+    ):
+        Runtime("fake-arm", backend, journal, boot_id="boot-bad", clock=clock, cameras=bad_set)
 
 
-def test_calibration_merge_and_sim_over_real_overlay_cli(
+def test_sim_over_real_overlay_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     pytest.importorskip("mujoco")
     monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
 
-    base = CameraRig(
-        cameras={
-            "overhead": CameraSpec(
-                role="robot",
-                parent_frame="world",
-                pos_m=[0.7, -0.4, 0.6],
-                look_at_m=[0.3, 0.0, 0.2],
-                resolution=[320, 240],
-                fovy_deg=58.0,
-                device=CameraDevice(driver="avfoundation", source="0", fps=30),
-            )
-        }
+    cam_toml = save_camera_rig(
+        CameraRig(
+            cameras={
+                "overhead": CameraSpec(
+                    role="robot",
+                    parent_frame="world",
+                    pos_m=[0.7, -0.4, 0.6],
+                    look_at_m=[0.3, 0.0, 0.2],
+                    resolution=[320, 240],
+                    focal_px=[295.4, 296.1],
+                    principal_px=[164.2, 118.5],
+                    calibration="calibrated",
+                    device=CameraDevice(driver="avfoundation", source="0", fps=30),
+                )
+            }
+        ),
+        tmp_path / "cameras.toml",
     )
-    updated = apply_calibration_to_rig(
-        base,
-        "overhead",
-        resolution=[320, 240],
-        focal_px=[295.4, 296.1],
-        principal_px=[164.2, 118.5],
-        distortion=[-0.12, 0.03, 0.0, 0.0, 0.0],
-        reprojection_error_px=0.31,
-    )
-    cam = updated.cameras["overhead"]
-    assert cam.calibration == "calibrated"
-    assert cam.pos_m == [0.7, -0.4, 0.6]
-    assert cam.look_at_m == [0.3, 0.0, 0.2]
-    assert cam.device is not None and cam.device.source == "0"
-    assert cam.focal_px == [295.4, 296.1]
-
-    cam_toml = save_camera_rig(updated, tmp_path / "cameras.toml")
     real_img_path = tmp_path / "real.jpg"
     Image.fromarray(np.full((240, 320, 3), 40, dtype=np.uint8), mode="RGB").save(real_img_path, format="JPEG")
     out_overlay = tmp_path / "overlay.jpg"
@@ -541,7 +541,5 @@ def test_calibration_merge_and_sim_over_real_overlay_cli(
     assert rc == 0
     res = json.loads(capsys.readouterr().out)
     assert Path(res["out"]) == out_overlay.resolve()
-    assert out_overlay.is_file()
     with Image.open(out_overlay) as overlay_img:
         assert overlay_img.size == (320, 240)
-

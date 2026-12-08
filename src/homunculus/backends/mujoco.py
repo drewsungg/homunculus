@@ -65,14 +65,14 @@ from ..cameras import (
     camera_resolution_for_model,
     check_point_visibility,
     extract_cameras_from_model,
-    load_user_camera_layers,
+    load_camera_rig,
     mujoco_camera_world_optical_pose,
     read_mujoco_intrinsics,
     resolve_camera,
     update_live_camera,
 )
 from ..journal import Journal
-from ..kinematics import ModelKinematics, compose_tf, load_calibration, quat_inv, quat_mul
+from ..kinematics import ModelKinematics, compose_tf, quat_inv, quat_mul
 from ..models import (
     TERMINAL_GOAL_STATES,
     BackendInfo,
@@ -110,7 +110,7 @@ from ..runtime import (
     SystemClock,
 )
 from ..smooth import JointSmoothLimits
-from ..studio_host import ManualClock, PreviewResult, TaskHooks
+from ..studio_host import STUDIO_CAMERA_SLOT_PREFIX, ManualClock, PreviewResult, TaskHooks
 
 PERIOD_S = 0.01
 # Physics never runs more than this far behind the host clock; beyond it, time is dropped and counted as lag.
@@ -119,7 +119,6 @@ VIDEO_FPS = 20.0
 JPEG_QUALITY = 90
 SNAPSHOT_MAGIC = b"HST1"
 SNAPSHOT_STATE_SPEC = int(mujoco.mjtState.mjSTATE_INTEGRATION)
-STUDIO_CAMERA_SLOT_PREFIX = "_studio_cam_slot_"
 STUDIO_CAMERA_SLOTS = 8
 # The files of a Menagerie robot that are about it, not part of its model. They stay out of the folder a rig is
 # compiled in, so a rig may have a README and a LICENSE of its own.
@@ -203,22 +202,39 @@ def robots(
     }
 
 
-def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> None:
-    """Apply the rig's camera, contact geometry and servo settings before MuJoCo compiles it."""
+def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> dict[str, ResolvedCamera]:
+    """Apply body calibration, URDF servo/home synthesis, contact hulls, and manifest `[cameras.*]` before compile."""
+    is_urdf = rig.model.lower().endswith(".urdf")
     for transform in rig.body_transform:
         body = spec.body(transform.body)
         if body is None or body.name == "world":
             raise StartupError(f"no movable or mounted body named {transform.body!r} to calibrate in {rig.model}")
         body.pos = transform.pos
         body.quat = transform.quat
-    for mount in rig.mount:
-        body = spec.body(mount.body)
-        if body is None:
-            raise StartupError(
-                f"rig.toml mounts the camera {mount.camera!r} on the body {mount.body!r}, "
-                f"which the model {rig.model} does not have"
-            )
-        body.add_camera(name=mount.camera, pos=mount.pos, quat=mount.quat, fovy=mount.fovy)
+
+    if is_urdf:
+        # Raw URDFs ship without MuJoCo actuators or lighting; synthesize position servos so they drive immediately.
+        existing_targets = {act.target for act in spec.actuators}
+        for jname in (*rig.arm, *rig.gripper):
+            jnt = spec.joint(jname)
+            if jnt is None:
+                raise StartupError(f"the MuJoCo model has no joint named {jname!r}")
+            if jname not in existing_targets:
+                act = spec.add_actuator(
+                    name=f"act_{jname}",
+                    target=jname,
+                    trntype=mujoco.mjtTrn.mjTRN_JOINT,
+                    gaintype=mujoco.mjtGain.mjGAIN_FIXED,
+                    biastype=mujoco.mjtBias.mjBIAS_AFFINE,
+                    gainprm=[100.0, *([0.0] * 9)],
+                    biasprm=[0.0, -100.0, -10.0, *([0.0] * 7)],
+                )
+                if jnt.limited:
+                    act.ctrllimited = True
+                    act.ctrlrange = list(jnt.range)
+        if not list(spec.lights):
+            spec.worldbody.add_light(pos=[0.0, 0.0, 2.5], dir=[0.0, 0.0, -1.0])
+
     if rig.arm_gravity_feedforward:
         arm_bodies = {spec.joint(name).parent.name for name in rig.arm}
         for body in spec.bodies:
@@ -253,6 +269,27 @@ def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> None:
             raise StartupError(f"cannot read collision hulls in {path}: {error}") from error
         spec.delete(geom)
 
+    if spec.key("home") is None and (is_urdf or rig.home):
+        tmp_model = spec.compile()
+        qpos = np.zeros(tmp_model.nq, dtype=float)
+        ctrl = np.zeros(tmp_model.nu, dtype=float)
+        for jname in (*rig.arm, *rig.gripper):
+            jid = tmp_model.joint(jname).id
+            qadr = int(tmp_model.jnt_qposadr[jid])
+            lo, hi = float(tmp_model.jnt_range[jid, 0]), float(tmp_model.jnt_range[jid, 1])
+            default_q = float(np.clip(0.0, lo, hi)) if tmp_model.jnt_limited[jid] else 0.0
+            q_val = float(rig.home[jname]) if jname in rig.home else default_q
+            qpos[qadr] = q_val
+            for a in range(tmp_model.nu):
+                is_joint_act = tmp_model.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_JOINT
+                if is_joint_act and int(tmp_model.actuator_trnid[a, 0]) == jid:
+                    ctrl[a] = q_val
+        spec.add_key(name="home", qpos=qpos.tolist(), ctrl=ctrl.tolist())
+
+    if rig.cameras:
+        return apply_cameras_to_spec(spec, rig.camera_rig(), base_robot_cameras=rig.robot_camera_names())
+    return {}
+
 
 def _hash_directory(digest: Any, root: Path, prefix: str = "") -> None:
     for directory, subdirectories, names in root.walk(follow_symlinks=True):
@@ -278,15 +315,15 @@ def _robot_root_bodies(spec: mujoco.MjSpec, rig: rigs.Rig) -> set[str]:
         joint = spec.joint(jname)
         if joint is not None:
             add_root(joint.parent)
-    for mount in rig.mount:
-        add_root(spec.body(mount.body))
     if rig.tool_site is not None:
         site = spec.site(rig.tool_site)
         if site is not None:
             add_root(site.parent)
         else:
             add_root(spec.body(rig.tool_site))
-    for cname in rig.cameras:
+    for cname, cspec in rig.cameras.items():
+        if cspec.parent_frame != "world":
+            add_root(spec.body(cspec.parent_frame))
         cam = spec.camera(cname)
         if cam is not None and cam.parent is not None and cam.parent.name != "world":
             add_root(cam.parent)
@@ -351,7 +388,7 @@ def _compose_scene(
     robot_spec.attach(env_spec, prefix="env_", frame=robot_spec.worldbody.add_frame())
 
 
-def _compile_rig(
+def compile_rig(
     folder: Path,
     rig: rigs.Rig,
     *,
@@ -359,17 +396,10 @@ def _compile_rig(
     mount: str | None = None,
     mount_pos: Sequence[float] | None = None,
     mount_quat: Sequence[float] | None = None,
-    camera_layers: Sequence[CameraRig] = (),
+    camera_overlay: CameraRig | None = None,
     authoring: bool = False,
 ) -> tuple[mujoco.MjModel, dict[str, str], dict[str, ResolvedCamera], bool]:
-    """The rig's model, compiled (optionally composed with a task `scene` and `camera_layers`), and revisions.
-
-    A model can only `<include>` a robot that sits in its own folder: MuJoCo looks for an included file's meshes
-    from the including file. So the rig's files and its Menagerie robot's files are set side by side, as links,
-    in a folder that lasts for the compile. Nothing is written into the rig or into Menagerie's download.
-
-    A name that starts with a dot is not part of a rig: `.git`, or the `.DS_Store` that macOS leaves in a folder.
-    """
+    """Compile a body folder (MJCF or URDF, optional task `scene`, optional `camera_overlay`) into `MjModel`."""
     with tempfile.TemporaryDirectory(prefix="homunculus-rig-") as temporary:
         side_by_side = Path(temporary)
         for entry in folder.iterdir():
@@ -395,9 +425,6 @@ def _compile_rig(
                         "which load side by side; rename the rig's"
                     )
                 (side_by_side / entry.name).symlink_to(entry)
-        # `model_sha256` is over every file beside the model, by its name there and its bytes, so it is the same
-        # on every machine and changes when any file the model includes does. The compiled model would not do:
-        # it records the path of this temporary folder. A file the model names by an absolute path is not in it.
         digest = hashlib.sha256()
         _hash_directory(digest, side_by_side)
         if scene is not None:
@@ -416,30 +443,29 @@ def _compile_rig(
                 ).encode()
             )
             source["scene"] = scene.name
-        if camera_layers:
-            cam_digest = hashlib.sha256()
-            for layer in camera_layers:
-                raw_layer = layer.model_dump_json().encode("utf-8")
-                digest.update(raw_layer)
-                cam_digest.update(raw_layer)
-            source["cameras_sha256"] = cam_digest.hexdigest()[:12]
+        if camera_overlay is not None:
+            raw_layer = camera_overlay.model_dump_json().encode("utf-8")
+            digest.update(raw_layer)
+            source["cameras_sha256"] = hashlib.sha256(raw_layer).hexdigest()[:12]
         revisions = {"model_sha256": digest.hexdigest()[:12], **source}
         try:
             spec = mujoco.MjSpec.from_file(str(side_by_side / rig.model))
-            configure_rig(spec, folder, rig)
+            resolved_cameras = configure_rig(spec, folder, rig)
             if scene is not None:
                 _compose_scene(spec, rig, scene, mount=mount, mount_pos=mount_pos, mount_quat=mount_quat)
-            resolved_from_layers: dict[str, ResolvedCamera] = {}
+                # Drop demo world cameras that _compose_scene removed.
+                resolved_cameras = {k: v for k, v in resolved_cameras.items() if spec.camera(k) is not None}
             replaced_any = False
-            for layer in camera_layers:
-                if layer.replace:
-                    resolved_from_layers.clear()
+            if camera_overlay is not None:
+                if camera_overlay.replace:
+                    resolved_cameras.clear()
                     replaced_any = True
-                for cname, cspec in layer.cameras.items():
+                for cname, cspec in camera_overlay.cameras.items():
                     if not cspec.enabled:
-                        resolved_from_layers.pop(cname, None)
-                layer_resolved = apply_cameras_to_spec(spec, layer, base_robot_cameras=rig.cameras)
-                resolved_from_layers.update(layer_resolved)
+                        resolved_cameras.pop(cname, None)
+                resolved_cameras.update(
+                    apply_cameras_to_spec(spec, camera_overlay, base_robot_cameras=rig.robot_camera_names())
+                )
             if authoring:
                 for slot_idx in range(STUDIO_CAMERA_SLOTS):
                     spec.worldbody.add_camera(
@@ -448,32 +474,18 @@ def _compile_rig(
                         quat=[1.0, 0.0, 0.0, 0.0],
                         fovy=58.0,
                     )
-            return spec.compile(), revisions, resolved_from_layers, replaced_any
+            return spec.compile(), revisions, resolved_cameras, replaced_any
         except ValueError as error:
             raise StartupError(f"cannot load the model {rig.model} of the rig {folder}: {error}") from None
 
 
-def _compile(
-    folder: Path,
-    rig: rigs.Rig,
-    *,
-    scene: Path | None = None,
-    mount: str | None = None,
-    mount_pos: Sequence[float] | None = None,
-    mount_quat: Sequence[float] | None = None,
-    camera_layers: Sequence[CameraRig] = (),
-) -> tuple[mujoco.MjModel, dict[str, str]]:
-    """Compile a rig folder (and optional scene / camera_layers) into `(MjModel, revisions)`."""
-    model, revisions, _, _ = _compile_rig(
-        folder,
-        rig,
-        scene=scene,
-        mount=mount,
-        mount_pos=mount_pos,
-        mount_quat=mount_quat,
-        camera_layers=camera_layers,
-    )
-    return model, revisions
+@dataclass
+class _SimCamera:
+    """Single source of truth for one active camera in `MujocoBackend`."""
+
+    cam_id: int
+    kind: Literal["camera", "spectator_camera"]
+    spec: ResolvedCamera
 
 
 @dataclass
@@ -524,32 +536,29 @@ class MujocoBackend(Backend):
         authoring: bool = False,
         hooks: TaskHooks | None = None,
     ):
-        """`folder` is a rig: rig.toml and the model it names."""
+        """`folder` is a body/rig folder (`body.toml` or `rig.toml` + MJCF/URDF)."""
         rig = rigs.load(folder)
         self._smooth = rig.smooth if smooth is None else smooth
         self._clock_mode: Literal["realtime", "stepped"] = clock_mode
         self._authoring = authoring
         self._hooks = hooks
-        arm, gripper, rig_cameras = rig.arm, rig.gripper, rig.cameras
+        arm, gripper = rig.arm, rig.gripper
+        rig_robot_cameras = rig.robot_camera_names()
 
-        effective_id = robot_id or folder.name
+        camera_overlay: CameraRig | None = None
         if isinstance(cameras, CameraRig):
-            camera_layers: list[CameraRig] = [cameras]
-        else:
-            calibration, _ = load_calibration(effective_id)
-            explicit_path = Path(cameras) if cameras is not None else None
-            camera_layers, _ = load_user_camera_layers(
-                effective_id, explicit_path=explicit_path, calibration=calibration
-            )
+            camera_overlay = cameras
+        elif cameras is not None:
+            camera_overlay, _ = load_camera_rig(Path(cameras))
 
-        self._model, revisions, resolved_from_layers, replaced_any = _compile_rig(
+        self._model, revisions, resolved_cameras, replaced_any = compile_rig(
             folder,
             rig,
             scene=scene,
             mount=mount,
             mount_pos=mount_pos,
             mount_quat=mount_quat,
-            camera_layers=camera_layers,
+            camera_overlay=camera_overlay,
             authoring=authoring,
         )
         name = self._model.names.split(b"\0", 1)[0].decode()  # <mujoco model="...">
@@ -580,45 +589,35 @@ class MujocoBackend(Backend):
         self._slot_cids: set[int] = set(self._free_studio_slots)
         named = [cname for cname in all_named if not cname.startswith(STUDIO_CAMERA_SLOT_PREFIX)]
 
-        disabled_by_layers = {
-            cname for layer in camera_layers for cname, cspec in layer.cameras.items() if not cspec.enabled
-        }
-        if scene is None and not replaced_any:
-            for camera in rig_cameras:
-                if camera not in named and camera not in disabled_by_layers:
-                    raise StartupError(
-                        f"the rig's model has no camera named {camera!r}; it has {named}. rig.toml's `cameras` names "
-                        "the robot's own, and each `[[mount]]` adds one"
-                    )
-
-        self._camera_ids: dict[str, int] = {cname: model.camera(cname).id for cname in named}
-        self._cameras: dict[str, Literal["camera", "spectator_camera"]] = {}
-        robot_set = set(rig_cameras)
+        robot_set = set(rig_robot_cameras)
+        overlay_items = camera_overlay.cameras.items() if camera_overlay else ()
+        overlay_roles = {cname: cspec.role for cname, cspec in overlay_items if cspec.enabled}
+        kinds: dict[str, Literal["camera", "spectator_camera"]] = {}
         for cname in named:
-            if cname in resolved_from_layers:
-                self._cameras[cname] = "camera" if resolved_from_layers[cname].role == "robot" else "spectator_camera"
+            if cname in overlay_roles:
+                kinds[cname] = "camera" if overlay_roles[cname] == "robot" else "spectator_camera"
+            elif cname in resolved_cameras:
+                kinds[cname] = "camera" if resolved_cameras[cname].role == "robot" else "spectator_camera"
             elif replaced_any:
-                self._cameras[cname] = "spectator_camera"
+                kinds[cname] = "spectator_camera"
             elif scene is None:
-                self._cameras[cname] = "camera" if cname in robot_set else "spectator_camera"
+                kinds[cname] = "camera" if cname in robot_set else "spectator_camera"
             elif cname in robot_set or (
                 cname.startswith("env_") and "overview" not in cname.lower() and "spectator" not in cname.lower()
             ):
-                self._cameras[cname] = "camera"
+                kinds[cname] = "camera"
             else:
-                self._cameras[cname] = "spectator_camera"
+                kinds[cname] = "spectator_camera"
 
         extracted_rig = extract_cameras_from_model(
             model,
-            robot_cameras=[cname for cname, kind in self._cameras.items() if kind == "camera"],
-            resolved_meta=resolved_from_layers,
+            robot_cameras=[cname for cname, kind in kinds.items() if kind == "camera"],
+            resolved_meta=resolved_cameras,
         )
-        self._camera_specs: dict[str, ResolvedCamera] = {}
+        self._cameras: dict[str, _SimCamera] = {}
         for cname in named:
-            if cname in resolved_from_layers:
-                self._camera_specs[cname] = resolved_from_layers[cname]
-            elif cname in extracted_rig.cameras:
-                self._camera_specs[cname] = resolve_camera(cname, extracted_rig.cameras[cname])
+            spec = resolved_cameras.get(cname) or resolve_camera(cname, extracted_rig.cameras[cname])
+            self._cameras[cname] = _SimCamera(cam_id=model.camera(cname).id, kind=kinds[cname], spec=spec)
 
         # Captures render on one thread of their own. The renderer's OpenGL context stays locked to the thread
         # that first used it: used, or even freed, from another thread, it waits for that one forever.
@@ -680,7 +679,7 @@ class MujocoBackend(Backend):
             self._model,
             joint_names=all_joints,
             tool_frame=rig.tool_site,
-            camera_ids={name: self._camera_ids[name] for name, kind in self._cameras.items() if kind == "camera"},
+            camera_ids={name: cam.cam_id for name, cam in self._cameras.items() if cam.kind == "camera"},
             calibration="sim_exact",
         )
         self._tool_limits: ToolPoseLimits | None = None
@@ -706,11 +705,11 @@ class MujocoBackend(Backend):
         self._reset()
 
     def _active_frames(self) -> list[str]:
-        return ["world", *(name for name, kind in self._cameras.items() if kind == "camera")]
+        return ["world", *(name for name, cam in self._cameras.items() if cam.kind == "camera")]
 
     def _sync_camera_kinematics(self) -> None:
         self._kinematics.set_cameras(
-            {name: self._camera_ids[name] for name, kind in self._cameras.items() if kind == "camera"}
+            {name: cam.cam_id for name, cam in self._cameras.items() if cam.kind == "camera"}
         )
         if self._tool_limits is not None:
             self._tool_limits = self._tool_limits.model_copy(update={"frames": self._active_frames()})
@@ -898,10 +897,7 @@ class MujocoBackend(Backend):
                     )
                     for rid in self._groups
                 ),
-                *(
-                    self._camera_sensor_info(name, kind)
-                    for name, kind in self._cameras.items()
-                ),
+                *(self._camera_sensor_info(name, cam) for name, cam in self._cameras.items()),
             ],
             revisions=self._revisions,
             resources=[group.spec for group in self._groups.values()],
@@ -1159,14 +1155,12 @@ class MujocoBackend(Backend):
             detail=detail,
         )
 
-    def _camera_sensor_info(self, name: str, kind: Literal["camera", "spectator_camera"]) -> SensorInfo:
-        cid = self._camera_ids[name]
-        w, h = camera_resolution_for_model(self._model, cid)
-        spec = self._camera_specs.get(name)
-        fmt = "RGB as JPEG and aligned metric depth" if (spec is not None and spec.depth) else "RGB as JPEG"
+    def _camera_sensor_info(self, name: str, cam: _SimCamera) -> SensorInfo:
+        w, h = camera_resolution_for_model(self._model, cam.cam_id)
+        fmt = "RGB as JPEG and aligned metric depth" if cam.spec.depth else "RGB as JPEG"
         return SensorInfo(
             id=name,
-            kind=kind,
+            kind=cam.kind,
             provenance="simulation_ground_truth",
             description=f"{w}x{h} {fmt}, rendered from camera {name!r}",
             video_fps=VIDEO_FPS,
@@ -1188,8 +1182,9 @@ class MujocoBackend(Backend):
             raise RobotError("invalid_request", f"invalid camera spec for {name!r}: {error}") from None
 
         with self._stepping:
-            if name in self._camera_ids:
-                cid = self._camera_ids[name]
+            existing = self._cameras.get(name)
+            if existing is not None:
+                cid = existing.cam_id
             else:
                 if not self._free_studio_slots:
                     raise RobotError(
@@ -1201,37 +1196,34 @@ class MujocoBackend(Backend):
             try:
                 update_live_camera(self._model, self._data, name, resolved, cam_id=cid)
             except Exception:
-                if name not in self._camera_ids and cid in self._slot_cids:
+                if existing is None and cid in self._slot_cids:
                     self._free_studio_slots.insert(0, cid)
                 raise
-            self._camera_ids[name] = cid
-            self._cameras[name] = "camera" if resolved.role == "robot" else "spectator_camera"
-            self._camera_specs[name] = resolved
+            kind: Literal["camera", "spectator_camera"] = "camera" if resolved.role == "robot" else "spectator_camera"
+            self._cameras[name] = _SimCamera(cam_id=cid, kind=kind, spec=resolved)
             self._sync_camera_kinematics()
             return self._serialize_studio_camera(name, self._data)
 
     def _remove_studio_camera(self, parameters: dict[str, Any]) -> dict[str, Any]:
         name = parameters.get("name")
-        if not isinstance(name, str) or name not in self._camera_ids:
+        if not isinstance(name, str) or name not in self._cameras:
             raise RobotError("unsupported_sensor", f"no camera named {name!r}")
         with self._stepping:
-            cid = self._camera_ids.pop(name)
-            self._cameras.pop(name, None)
-            self._camera_specs.pop(name, None)
-            if cid in self._slot_cids:
-                self._free_studio_slots.append(cid)
+            cam = self._cameras.pop(name)
+            if cam.cam_id in self._slot_cids:
+                self._free_studio_slots.append(cam.cam_id)
                 self._free_studio_slots.sort()
             self._sync_camera_kinematics()
         return {"removed": name}
 
     def _serialize_studio_camera(self, name: str, data: mujoco.MjData) -> dict[str, Any]:
-        cid = self._camera_ids[name]
-        spec = self._camera_specs[name]
-        w_pos, w_xyzw = mujoco_camera_world_optical_pose(data, cid)
+        cam = self._cameras[name]
+        spec = cam.spec
+        w_pos, w_xyzw = mujoco_camera_world_optical_pose(data, cam.cam_id)
         intr = spec.intrinsics
         return {
             "name": name,
-            "cam_id": cid,
+            "cam_id": cam.cam_id,
             "role": spec.role,
             "parent_frame": spec.parent_frame,
             "position_m": [round(v, 6) for v in spec.position_m],
@@ -1258,7 +1250,7 @@ class MujocoBackend(Backend):
         with self._stepping:
             src = preview_data if preview_data is not None else self._data
             mujoco.mj_camlight(self._model, src)
-            cams = [self._serialize_studio_camera(name, src) for name in self._camera_ids]
+            cams = [self._serialize_studio_camera(name, src) for name in self._cameras]
         bodies = ["world"]
         for bid in range(1, self._model.nbody):
             bname = self._model.body(bid).name
@@ -1288,7 +1280,7 @@ class MujocoBackend(Backend):
         return CameraRig(
             version=1,
             replace=replace,
-            cameras={name: spec.to_camera_spec() for name, spec in self._camera_specs.items()},
+            cameras={name: cam.spec.to_camera_spec() for name, cam in self._cameras.items()},
         )
 
     def studio_check_visibility(
@@ -1331,9 +1323,8 @@ class MujocoBackend(Backend):
                 return dist, hit_name
 
             reports: list[dict[str, Any]] = []
-            for cname, kind in self._cameras.items():
-                cid = self._camera_ids[cname]
-                spec = self._camera_specs[cname]
+            for cname, cam in self._cameras.items():
+                cid = cam.cam_id
                 w, h = camera_resolution_for_model(model, cid)
                 focal_px, principal_px = read_mujoco_intrinsics(model, cid, w, h)
                 cam_pos, cam_xyzw = mujoco_camera_world_optical_pose(data, cid)
@@ -1354,13 +1345,23 @@ class MujocoBackend(Backend):
                     point_world_m,
                     cname,
                     cam_img,
-                    depth_range_m=spec.depth_range_m,
+                    depth_range_m=cam.spec.depth_range_m,
                     raycast_fn=raycast,
                 )
                 entry = rep.to_dict()
-                entry["role"] = "robot" if kind == "camera" else "spectator"
+                entry["role"] = "robot" if cam.kind == "camera" else "spectator"
                 reports.append(entry)
             return reports
+
+    def render_at_joints(self, sensor: str, joint_positions: Mapping[str, float]) -> list[Frame]:
+        """Pose named joints kinematically and render `sensor` (for sim-over-real visual alignment checks)."""
+        with self._stepping:
+            for jname, qval in joint_positions.items():
+                jid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+                if jid >= 0:
+                    self._data.qpos[int(self._model.jnt_qposadr[jid])] = float(qval)
+            mujoco.mj_forward(self._model, self._data)
+        return self.capture(sensor)
 
     def capture(self, sensor: str) -> list[Frame]:
         return self._render_thread.submit(self._render, sensor).result()
@@ -1390,21 +1391,20 @@ class MujocoBackend(Backend):
         """On the render thread: render RGB (and optional metric depth) for `camera`."""
         model = self._model
         with self._stepping:
-            cid = self._camera_ids.get(camera)
-            if cid is None:
+            cam = self._cameras.get(camera)
+            if cam is None:
                 raise RobotError("unsupported_sensor", f"no camera named {camera!r}")
-            cam_spec = self._camera_specs.get(camera)
+            cid = cam.cam_id
+            cam_spec = cam.spec
             width, height = camera_resolution_for_model(model, cid)
             mujoco.mj_copyData(self._shown, model, self._data)
             mujoco.mj_camlight(model, self._shown)
             focal_px, principal_px = read_mujoco_intrinsics(model, cid, width, height)
             cam_pos, cam_xyzw = mujoco_camera_world_optical_pose(self._shown, cid)
             world = self._world_id()
-            want_depth = bool(cam_spec.depth) if cam_spec is not None else False
-            depth_range = cam_spec.depth_range_m if cam_spec is not None else (0.10, 5.0)
-            cal_status = (
-                "calibrated" if (cam_spec is not None and cam_spec.calibration == "calibrated") else "sim_exact"
-            )
+            want_depth = bool(cam_spec.depth)
+            depth_range = cam_spec.depth_range_m
+            cal_status = "calibrated" if cam_spec.calibration == "calibrated" else "sim_exact"
 
         renderer = self._get_renderer(width, height, camera)
         shown = self._shown

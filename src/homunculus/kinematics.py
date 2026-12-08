@@ -56,6 +56,27 @@ def quat_to_mat(xyzw: Sequence[float]) -> list[list[float]]:
     ]
 
 
+def mat3_to_xyzw(m: Sequence[Sequence[float]]) -> list[float]:
+    """Convert a 3x3 proper rotation matrix into a unit [x, y, z, w] quaternion."""
+    m00, m01, m02 = float(m[0][0]), float(m[0][1]), float(m[0][2])
+    m10, m11, m12 = float(m[1][0]), float(m[1][1]), float(m[1][2])
+    m20, m21, m22 = float(m[2][0]), float(m[2][1]), float(m[2][2])
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        w, x, y, z = 0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        s = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        w, x, y, z = (m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s
+    elif m11 > m22:
+        s = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        w, x, y, z = (m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s
+    else:
+        s = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        w, x, y, z = (m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s
+    return _normalize_quat((x, y, z, w))
+
+
 def quat_mul(a: Sequence[float], b: Sequence[float]) -> list[float]:
     ax, ay, az, aw = a
     bx, by, bz, bw = b
@@ -212,13 +233,14 @@ def project(
     return u, v, seen[2]
 
 
-def _camera_ray(
+def camera_ray(
     pixel_uv: Sequence[float],
     image: CameraImage,
     *,
-    transforms: Sequence[FrameTransform],
-    out_frame: str | None,
+    transforms: Sequence[FrameTransform] = (),
+    out_frame: str | None = None,
 ) -> tuple[list[float], list[float]]:
+    """Return `(origin_m, ray_dir)` in `out_frame` (default: camera pose frame) for pixel `(u, v)`."""
     focal, principal, cam_pose = _require_calibrated(image)
     u, v = float(pixel_uv[0]), float(pixel_uv[1])
     ray_cam = [(u - principal[0]) / focal[0], (v - principal[1]) / focal[1], 1.0]
@@ -249,10 +271,10 @@ def unproject(
     if depth_m is not None:
         if depth_m <= 0:
             raise RobotError("invalid_request", f"depth_m must be positive, got {depth_m:g}")
-        origin, ray_out = _camera_ray(pixel_uv, image, transforms=transforms, out_frame=out_frame)
+        origin, ray_out = camera_ray(pixel_uv, image, transforms=transforms, out_frame=out_frame)
         return [o + depth_m * d for o, d in zip(origin, ray_out, strict=True)]
     if plane_z is not None:
-        origin, ray_out = _camera_ray(pixel_uv, image, transforms=transforms, out_frame=out_frame)
+        origin, ray_out = camera_ray(pixel_uv, image, transforms=transforms, out_frame=out_frame)
         if abs(ray_out[2]) < 1e-9:
             raise RobotError("invalid_request", "camera ray is parallel to the horizontal plane")
         scale = (plane_z - origin[2]) / ray_out[2]

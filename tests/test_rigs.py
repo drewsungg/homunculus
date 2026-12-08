@@ -46,14 +46,15 @@ arm = ["swing", "reach"]
 """
 # The robot's own cameras: one the model has, and one the rig fixes to the carriage, looking straight down.
 CAMERAS = """
-cameras = ["above", "carried"]
+[cameras.above]
+role = "robot"
 
-[[mount]]
-camera = "carried"
-body = "carriage"
-pos = [0, 0, 0.5]
-quat = [1, 0, 0, 0]
-fovy = 60
+[cameras.carried]
+role = "robot"
+parent_frame = "carriage"
+pos_m = [0, 0, 0.5]
+orientation_xyzw = [1, 0, 0, 0]
+fovy_deg = 60
 """
 
 
@@ -87,7 +88,7 @@ def test_a_command_names_a_shipped_rig_in_any_case_and_a_rig_of_your_own_by_its_
     # A bare word is always a shipped rig's name, never a folder that happens to be here.
     with pytest.raises(StartupError, match="no rig named 'my-arm'"):
         rigs.find("my-arm")
-    with pytest.raises(StartupError, match=r"is not a rig: it has no rig\.toml"):
+    with pytest.raises(StartupError, match=r"is not a rig: it has no body\.toml or rig\.toml"):
         rigs.find("./objects")
 
 
@@ -98,7 +99,10 @@ def test_a_command_names_a_shipped_rig_in_any_case_and_a_rig_of_your_own_by_its_
         (RIG.replace('arm = ["swing", "reach"]', "arm = []"), "arm: List should have at least 1 item"),
         (RIG.replace('"two.xml"', '"models/two.xml"'), "model: String should match"),
         (RIG.replace('description = "two joints"', ""), "description: Field required"),
-        (RIG + CAMERAS.replace("pos = [0, 0, 0.5]", "pos = [0, 0]"), "mount.0.pos: List should have at least 3"),
+        (
+            RIG + CAMERAS.replace("pos_m = [0, 0, 0.5]", "pos_m = [0, 0]"),
+            "cameras.carried.pos_m: List should have at least 3",
+        ),
         (RIG + "arm = [", "is not TOML"),
     ],
 )
@@ -111,8 +115,8 @@ def test_a_rig_file_the_backend_could_not_use_is_refused_with_the_reason(tmp_pat
     "rig, says",
     [
         (RIG.replace('"reach"', '"stretch"'), "has no joint named 'stretch'"),
-        (RIG + 'cameras = ["wrist"]\n', "has no camera named 'wrist'; it has \\['above'\\]"),
-        (RIG + CAMERAS.replace('"carriage"', '"hand"'), "mounts the camera 'carried' on the body 'hand'"),
+        (RIG + '[cameras.wrist]\nrole = "robot"\n', "has no camera named 'wrist'; it has \\['above'\\]"),
+        (RIG + CAMERAS.replace('"carriage"', '"hand"'), "camera 'carried' mounts on unknown body 'hand'"),
         (RIG + 'menagerie = "franka_emika_pander"\n', "cannot get the robot 'franka_emika_pander' from MuJoCo"),
     ],
 )
@@ -208,7 +212,7 @@ def test_every_shipped_rig_passes_the_check(tmp_path, name):
 
     steps = check(rigs.find(name), tmp_path)
     assert [step for step in steps if not step.passed] == []
-    assert len(list(tmp_path.glob(f"{name}-*.jpg"))) == len(rigs.load(rigs.find(name)).cameras)
+    assert len(list(tmp_path.glob(f"{name}-*.jpg"))) == len(rigs.load(rigs.find(name)).robot_camera_names())
 
 
 def test_install_checks_a_rig_and_its_exit_status_says_whether_it_passed(tmp_path, monkeypatch, capsys):

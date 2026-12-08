@@ -35,7 +35,7 @@ from homunculus import rigs
 from homunculus.cameras import dumps_camera_rig_toml, save_camera_rig
 from homunculus.client import RobotClient, Target, TargetStore, default_home
 from homunculus.journal import Journal
-from homunculus.kinematics import compose_tf, resolve_transform, rotate_vec, unproject
+from homunculus.kinematics import camera_ray, unproject
 from homunculus.models import (
     TERMINAL_GOAL_STATES,
     Action,
@@ -52,9 +52,8 @@ from homunculus.models import (
     SessionOpen,
 )
 from homunculus.runtime import Backend, Principal, Runtime, StartupError, SystemClock
-from homunculus.server import Service, load_backends
+from homunculus.server import Service, load_backends, open_attached_cameras
 from homunculus.studio_host import (
-    AnchorDetection,
     ManualClock,
     PreviewResult,
     StudioCapabilities,
@@ -163,17 +162,17 @@ def _load_hooks(spec: str | None) -> TaskHooks | None:
     return hooks
 
 
-def _load_custom_backends(spec: str, options: dict[str, str]) -> dict[str, Backend]:
-    left, sep, _ = spec.partition(":")
-    if sep and (left.endswith(".py") or Path(left).expanduser().is_file()):
-        factory = _load_symbol(spec)
-        if not callable(factory):
-            raise StartupError(f"backend factory {spec!r} is not callable")
-        robots = factory(**options)
-        if not isinstance(robots, dict) or not all(isinstance(r, Backend) for r in robots.values()):
-            raise StartupError(f"{spec!r} must return a dict of robot IDs to Backend instances")
-        return robots
-    return load_backends(spec, options)
+def _fallback_cameras_state(desc: RobotDescription) -> dict[str, Any]:
+    return {
+        "cameras": [
+            {"name": s.id, "role": "robot" if s.kind == "camera" else "spectator"}
+            for s in desc.sensors
+            if s.kind in ("camera", "spectator_camera")
+        ],
+        "parent_frames": list(desc.frames),
+        "presets": [],
+        "free_slots": 0,
+    }
 
 
 class _Driver(Protocol):
@@ -231,8 +230,6 @@ class _Driver(Protocol):
     ) -> UnprojectOutcome: ...
 
     def task_snapshots(self) -> tuple[dict[str, Any], dict[str, Any]]: ...
-
-    def sim_time_s(self) -> float: ...
 
     def cameras_state(self) -> dict[str, Any]: ...
 
@@ -357,6 +354,7 @@ class _LocalDriver:
         self._manual_clock = manual_clock
         self._scene_pack = scene_pack
         self._scratch_data = scratch_data
+        self._scratch_lock = threading.Lock()
         self._hooks = hooks
         self._capabilities = capabilities
         self._req_ids = req_ids
@@ -395,9 +393,6 @@ class _LocalDriver:
     def describe(self) -> RobotDescription:
         return self._runtime.describe()
 
-    def sim_time_s(self) -> float:
-        return _observation_time_s(self._runtime.observe())
-
     def observe(self, cameras: Sequence[str] = ()) -> tuple[Observation, dict[str, bytes]]:
         obs = self._runtime.observe(list(cameras))
         images = {img.handle: self._runtime.image(img.handle)[1] for img in obs.images}
@@ -406,8 +401,9 @@ class _LocalDriver:
     def pack_live_frame(self) -> bytes | None:
         if self._scene_pack is None or not isinstance(self._backend, StudioHost):
             return None
-        self._backend.studio_copy_frame(self._scratch_data)
-        return self._scene_pack.pack_frame_bytes(self._scratch_data)
+        with self._scratch_lock:
+            self._backend.studio_copy_frame(self._scratch_data)
+            return self._scene_pack.pack_frame_bytes(self._scratch_data)
 
     def preview(
         self,
@@ -419,14 +415,15 @@ class _LocalDriver:
     ) -> tuple[PreviewResult, bytes | None]:
         if self._scene_pack is None or not isinstance(self._backend, StudioHost):
             raise RobotError("unsupported_operation", "this backend does not provide kinematic preview")
-        result = self._backend.studio_preview(
-            self._scratch_data,
-            target=target,
-            position_m=position_m,
-            orientation_xyzw=orientation_xyzw,
-            joint_positions=joint_positions,
-        )
-        return result, self._scene_pack.pack_frame_bytes(self._scratch_data)
+        with self._scratch_lock:
+            result = self._backend.studio_preview(
+                self._scratch_data,
+                target=target,
+                position_m=position_m,
+                orientation_xyzw=orientation_xyzw,
+                joint_positions=joint_positions,
+            )
+            return result, self._scene_pack.pack_frame_bytes(self._scratch_data)
 
     def execute_goal(
         self,
@@ -546,29 +543,24 @@ class _LocalDriver:
     ) -> UnprojectOutcome:
         if capture.depth_bytes is not None:
             return _unproject_from_depth_or_plane(capture, u, v, plane_z=plane_z)
-        if (
-            isinstance(self._backend, StudioHost)
-            and capture.rgb_image.camera_pose is not None
-            and capture.rgb_image.focal_px is not None
-            and capture.rgb_image.principal_px is not None
-        ):
+        if isinstance(self._backend, StudioHost) and capture.rgb_image.calibration != "uncalibrated":
             import mujoco
 
-            img = capture.rgb_image
-            ray_cam = [(u - img.principal_px[0]) / img.focal_px[0], (v - img.principal_px[1]) / img.focal_px[1], 1.0]
-            cam_pose = img.camera_pose
-            origin, cam_q = list(cam_pose.position_m), list(cam_pose.orientation_xyzw)
-            if cam_pose.frame_id != "world":
-                tf, _ = resolve_transform(capture.observation.transforms, cam_pose.frame_id, "world")
-                origin, cam_q = compose_tf(tf.position_m, tf.orientation_xyzw, origin, cam_q)
-            direction = np.asarray(rotate_vec(cam_q, ray_cam), dtype=np.float64)
+            origin, ray_dir = camera_ray(
+                (u, v),
+                capture.rgb_image,
+                transforms=capture.observation.transforms,
+                out_frame="world",
+            )
+            direction = np.asarray(ray_dir, dtype=np.float64)
             direction /= max(float(np.linalg.norm(direction)), 1e-12)
             pnt = np.asarray(origin, dtype=np.float64)
             model = self._backend.studio_model()
-            self._backend.studio_copy_frame(self._scratch_data)
             geomgroup = np.array([1, 1, 1, 0, 0, 0], dtype=np.uint8)
             geomid = np.array([-1], dtype=np.int32)
-            dist = float(mujoco.mj_ray(model, self._scratch_data, pnt, direction, geomgroup, 1, -1, geomid))
+            with self._scratch_lock:
+                self._backend.studio_copy_frame(self._scratch_data)
+                dist = float(mujoco.mj_ray(model, self._scratch_data, pnt, direction, geomgroup, 1, -1, geomid))
             if dist > 0.0:
                 hit = pnt + dist * direction
                 gname = (
@@ -589,36 +581,29 @@ class _LocalDriver:
         if self._hooks is None or not isinstance(self._backend, StudioHost):
             return {}, {}
         model = self._backend.studio_model()
-        self._backend.studio_copy_frame(self._scratch_data)
-        return self._hooks.telemetry(model, self._scratch_data), self._hooks.grade_preview(model, self._scratch_data)
+        with self._scratch_lock:
+            self._backend.studio_copy_frame(self._scratch_data)
+            return self._hooks.telemetry(model, self._scratch_data), self._hooks.grade_preview(
+                model, self._scratch_data
+            )
 
     def cameras_state(self) -> dict[str, Any]:
-        fn = getattr(self._backend, "studio_cameras", None)
-        if callable(fn):
-            return fn()
-        desc = self._runtime.describe()
-        return {
-            "cameras": [
-                {"name": s.id, "role": "robot" if s.kind == "camera" else "spectator"}
-                for s in desc.sensors
-                if s.kind in ("camera", "spectator_camera")
-            ],
-            "parent_frames": list(desc.frames),
-            "presets": [],
-            "free_slots": 0,
-        }
+        if isinstance(self._backend, StudioHost):
+            return self._backend.studio_cameras()
+        return _fallback_cameras_state(self._runtime.describe())
 
     def check_visibility(self, point_world_m: Sequence[float], *, use_preview: bool = False) -> list[dict[str, Any]]:
-        fn = getattr(self._backend, "studio_check_visibility", None)
-        if not callable(fn):
+        if not isinstance(self._backend, StudioHost):
             return []
-        return fn(point_world_m, preview_data=self._scratch_data if use_preview else None)
+        if use_preview:
+            with self._scratch_lock:
+                return self._backend.studio_check_visibility(point_world_m, preview_data=self._scratch_data)
+        return self._backend.studio_check_visibility(point_world_m)
 
     def export_cameras(self, *, replace: bool = False, out_path: Path) -> dict[str, Any]:
-        fn = getattr(self._backend, "studio_camera_rig", None)
-        if not callable(fn):
+        if not isinstance(self._backend, StudioHost):
             raise RobotError("unsupported_operation", "this backend does not support exporting cameras.toml")
-        rig = fn(replace=replace)
+        rig = self._backend.studio_camera_rig(replace=replace)
         header = (
             f"Exported from homunculus studio for {self._robot_id!r} — "
             "pass with `--cameras` to MuJoCo, Studio, custom forks, or real robots"
@@ -647,9 +632,9 @@ def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) ->
         manual_clock: ManualClock | None = None
         if spec.backend is not None:
             b_args = dict(spec.backend_args)
-            if spec.cameras is not None and "cameras" not in b_args:
+            if spec.backend == "mujoco" and spec.cameras is not None and "cameras" not in b_args:
                 b_args["cameras"] = str(spec.cameras)
-            backends = _load_custom_backends(spec.backend, b_args)
+            backends = load_backends(spec.backend, b_args)
             for b in backends.values():
                 resources.enter_context(b)
             if spec.robot_id is not None:
@@ -667,6 +652,7 @@ def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) ->
             else:
                 clock = SystemClock()
                 clock_mode = "realtime"
+            attached_cameras = open_attached_cameras(backend, cameras_path=spec.cameras, stack=resources, clock=clock)
         else:
             from homunculus.backends.mujoco import MujocoBackend
 
@@ -695,11 +681,14 @@ def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) ->
                     hooks=hooks,
                 )
             )
+            attached_cameras = None
 
         boot_id = "studio-" + secrets.token_hex(6)
         studio_home.mkdir(parents=True, exist_ok=True)
         journal = resources.enter_context(Journal(studio_home / f"{boot_id}.sqlite", boot_id))
-        runtime = Runtime(rid, backend, journal, boot_id=boot_id, clock=clock, limits=ServiceLimits())
+        runtime = Runtime(
+            rid, backend, journal, boot_id=boot_id, clock=clock, limits=ServiceLimits(), cameras=attached_cameras
+        )
 
         if manual_clock is None:
             principals = {
@@ -782,9 +771,6 @@ class _RemoteDriver:
     def describe(self) -> RobotDescription:
         return self._client.describe()
 
-    def sim_time_s(self) -> float:
-        return _observation_time_s(self._client.observe())
-
     def observe(self, cameras: Sequence[str] = ()) -> tuple[Observation, dict[str, bytes]]:
         obs = self._client.observe(cameras=list(cameras))
         images = {img.handle: self._client.image(img.handle)[1] for img in obs.images}
@@ -847,17 +833,7 @@ class _RemoteDriver:
         return {}, {}
 
     def cameras_state(self) -> dict[str, Any]:
-        desc = self._client.describe()
-        return {
-            "cameras": [
-                {"name": s.id, "role": "robot" if s.kind == "camera" else "spectator"}
-                for s in desc.sensors
-                if s.kind in ("camera", "spectator_camera")
-            ],
-            "parent_frames": list(desc.frames),
-            "presets": [],
-            "free_slots": 0,
-        }
+        return _fallback_cameras_state(self._client.describe())
 
     def check_visibility(self, point_world_m: Sequence[float], *, use_preview: bool = False) -> list[dict[str, Any]]:
         return []
@@ -933,7 +909,6 @@ class StudioSession:
         self.nodes: dict[str, dict[str, Any]] = {}
         self.active_node_id: str = "n_0000"
         self.latest_captures: dict[str, CachedCapture] = {}
-        self.latest_anchors: dict[str, AnchorDetection] = {}
 
     @property
     def _driver(self) -> _Driver:
@@ -972,7 +947,6 @@ class StudioSession:
         (self.session_dir / "nodes").mkdir(parents=True, exist_ok=True)
         self.nodes = {}
         self.latest_captures = {}
-        self.latest_anchors = {}
 
         pack = self._driver.scene_pack
         self.session_meta = {
@@ -1286,9 +1260,7 @@ class StudioSession:
         detections: list[dict[str, Any]] = []
         if self._driver.hooks is not None and self._driver.hooks.has_anchors:
             found = self._driver.hooks.detect_anchors(obs, img_bytes)
-            for det in found:
-                self.latest_anchors[det.name] = det
-                detections.append(det.model_dump())
+            detections = [det.model_dump() for det in found]
 
         node_out: dict[str, Any] | None = None
         if record_step:
