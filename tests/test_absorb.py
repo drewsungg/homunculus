@@ -138,3 +138,78 @@ def test_absorb_and_shed_local_plugin_end_to_end(
         for name in list(sys.modules):
             if name == "homunculus_toy" or name.startswith("homunculus_toy."):
                 del sys.modules[name]
+
+
+def test_absorb_and_shed_declarative_urdf_body_with_cameras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("mujoco")
+    from homunculus.backends.mujoco import MujocoBackend
+    from homunculus.studio_host import ManualClock
+
+    monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
+    body_dir = tmp_path / "mini-arm"
+    body_dir.mkdir()
+    (body_dir / "mini.urdf").write_text(
+        """<robot name="mini_arm">
+  <link name="base_link"/>
+  <link name="link1">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><box size="0.06 0.06 0.25"/></geometry></visual>
+    <collision><geometry><box size="0.06 0.06 0.25"/></geometry></collision>
+  </link>
+  <joint name="joint1" type="revolute">
+    <parent link="base_link"/><child link="link1"/>
+    <origin xyz="0 0 0.125"/><axis xyz="0 0 1"/>
+    <limit lower="-1.5" upper="1.5" effort="20" velocity="2"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+    (body_dir / "body.toml").write_text(
+        """description = "Declarative URDF 1-DOF arm with wrist camera (zero Python)"
+model = "mini.urdf"
+arm = ["joint1"]
+home = { joint1 = 0.2 }
+smooth = true
+tool_site = "link1"
+
+[cameras.wrist_cam]
+role = "robot"
+parent_frame = "link1"
+pos_m = [0.0, 0.05, 0.12]
+euler_deg = [180.0, 0.0, 0.0]
+resolution = [320, 240]
+fovy_deg = 60.0
+""",
+        encoding="utf-8",
+    )
+
+    assert cli_main(["--json", "absorb", str(body_dir)]) == 0
+    absorbed = json.loads(capsys.readouterr().out)
+    assert absorbed["name"] == "mini-arm"
+    assert absorbed["rigs"] == ["mini-arm"]
+    assert absorbed["backends"] == []
+
+    # Immediately discoverable in `homunculus rigs` and `homunculus absorb` listing.
+    assert cli_main(["--json", "rigs"]) == 0
+    listed_rigs = {r["name"]: r["source"] for r in json.loads(capsys.readouterr().out)["rigs"]}
+    assert listed_rigs["mini-arm"] == "absorbed"
+    assert cli_main(["--json", "absorb"]) == 0
+    listed_bodies = {b["name"]: b["source"] for b in json.loads(capsys.readouterr().out)["bodies"]}
+    assert listed_bodies["mini-arm"] == "body"
+
+    # Compiles native URDF with synthesized servo + home keyframe + camera and renders cleanly.
+    with MujocoBackend(ManualClock(), rigs.find("mini-arm"), clock_mode="stepped") as backend:
+        fb = backend.advance()
+        assert fb.samples["arm"].values["positions"]["joint1"] == pytest.approx(0.2, abs=1e-4)
+        frames = backend.capture("wrist_cam")
+        assert len(frames) == 1
+        assert (frames[0].image.width, frames[0].image.height) == (320, 240)
+
+    # Shed cleanly removes the data body.
+    assert cli_main(["--json", "shed", "mini-arm"]) == 0
+    capsys.readouterr()
+    with pytest.raises(StartupError, match="no rig named 'mini-arm'"):
+        rigs.find("mini-arm")

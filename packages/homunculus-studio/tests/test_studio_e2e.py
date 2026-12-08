@@ -16,6 +16,7 @@ from typing import Any
 
 import anyio
 import httpx
+import pytest
 from homunculus_studio.server import create_app
 from homunculus_studio.session import LocalLaunch, StudioSession
 
@@ -364,3 +365,106 @@ def test_exported_oracle_sh_replays_verbatim_against_real_homunculus_serve(tmp_p
         replayed_width = obs["samples"]["gripper"]["values"]["width_m"]
         assert abs(replayed_j1 - studio_j1) < 0.02
         assert abs(replayed_width - studio_width) < 0.005
+
+
+def test_studio_camera_workbench_live_edit_visibility_and_portable_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from homunculus import rigs
+    from homunculus.backends.mujoco import MujocoBackend
+    from homunculus.cameras import CameraRig, CameraSpec, load_camera_rig, save_camera_rig
+    from homunculus.studio_host import ManualClock
+
+    monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
+    initial_cam_file = save_camera_rig(
+        CameraRig(
+            replace=False,
+            cameras={
+                "workspace": CameraSpec(fovy_deg=64.0, depth=True),
+            },
+        ),
+        tmp_path / "initial_cameras.toml",
+    )
+
+    async def scenario() -> Path:
+        session = StudioSession(
+            LocalLaunch(rig="panda", cameras=initial_cam_file, clock_mode="stepped"),
+            studio_root=tmp_path / "studio",
+        )
+        async with _studio_client(session) as client:
+            boot = (await client.get("/api/bootstrap")).json()
+            assert boot["capabilities"]["has_cameras"] is True
+            cams = {c["name"]: c for c in boot["cameras"]["cameras"]}
+            assert "wrist" in cams and "workspace" in cams
+            assert cams["workspace"]["depth"] is True
+            assert cams["workspace"]["fovy_deg"] == pytest.approx(64.0, abs=0.2)
+
+            # Dynamically add a new RGB-D camera mid-session (zero recompile)
+            add_resp = await client.post(
+                "/api/cameras/set",
+                json={
+                    "name": "side_rgbd",
+                    "spec": {
+                        "enabled": True,
+                        "role": "robot",
+                        "parent_frame": "world",
+                        "pos_m": [0.75, -0.55, 0.55],
+                        "look_at_m": [0.30, 0.0, 0.25],
+                        "resolution": [800, 450],
+                        "preset": "realsense_d435i_color",
+                        "depth": True,
+                    },
+                },
+            )
+            assert add_resp.status_code == 200, add_resp.text
+            added = add_resp.json()
+            assert any(c["name"] == "side_rgbd" for c in added["cameras"]["cameras"])
+            assert any(s["id"] == "side_rgbd" for s in added["description"]["sensors"])
+
+            # Observe the new RGB-D camera -> verify resolution + depth preview PNG
+            obs_resp = await client.post("/api/observe", json={"camera": "side_rgbd", "record_step": False})
+            assert obs_resp.status_code == 200, obs_resp.text
+            obs_data = obs_resp.json()
+            assert (obs_data["width"], obs_data["height"]) == (800, 450)
+            assert obs_data["has_depth"] is True
+            assert obs_data["depth_b64"] is not None
+
+            # Preview IK automatically returns per-camera visibility HUD including side_rgbd
+            tool_pos = boot["observation"]["samples"]["arm"]["values"]["tool"]["position_m"]
+            prev_resp = await client.post(
+                "/api/preview",
+                json={"target": "arm", "position_m": [tool_pos[0] + 0.03, tool_pos[1], tool_pos[2]]},
+            )
+            assert prev_resp.status_code == 200, prev_resp.text
+            vis_names = {r["camera"] for r in prev_resp.json()["visibility"]}
+            assert {"wrist", "workspace", "side_rgbd"} <= vis_names
+
+            # Export portable cameras.toml (replace=True)
+            exp_path = tmp_path / "exported_cameras.toml"
+            exp_resp = await client.post(
+                "/api/cameras/export", json={"replace": True, "path": str(exp_path)}
+            )
+            assert exp_resp.status_code == 200, exp_resp.text
+            exp_data = exp_resp.json()
+            assert exp_data["replace"] is True
+            assert "side_rgbd" in exp_data["toml_text"]
+
+            # Remove the dynamic camera cleanly
+            rem_resp = await client.post("/api/cameras/remove", json={"name": "side_rgbd"})
+            assert rem_resp.status_code == 200, rem_resp.text
+            assert not any(c["name"] == "side_rgbd" for c in rem_resp.json()["cameras"]["cameras"])
+            return exp_path
+
+    exported_path = anyio.run(scenario)
+
+    # Reload exported cameras.toml into a fresh MujocoBackend and verify portability!
+    rig_doc, _ = load_camera_rig(exported_path)
+    assert rig_doc.replace is True
+    assert "side_rgbd" in rig_doc.cameras
+    with MujocoBackend(ManualClock(), rigs.find("panda"), cameras=exported_path, clock_mode="stepped") as backend:
+        sensors = {s.id: s for s in backend.describe().sensors}
+        assert "side_rgbd" in sensors
+        frames = backend.capture("side_rgbd")
+        assert len(frames) == 2  # RGB + aligned depth
+        assert (frames[0].image.width, frames[0].image.height) == (800, 450)
+        assert frames[1].image.kind == "depth"

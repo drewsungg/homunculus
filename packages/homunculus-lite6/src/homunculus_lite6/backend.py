@@ -1,19 +1,17 @@
-"""Real UFactory Lite 6 backend for homunculus: the official xArm SDK over Ethernet + macOS AVFoundation wrist camera.
+"""Real UFactory Lite 6 backend for homunculus: the official xArm SDK over Ethernet.
 
-Serve directly or as a background daemon:
+Serve directly or as a background daemon (attach cameras via `body.toml` or `--cameras cameras.toml`):
 
-    homunculus service start --backend lite6_real
+    homunculus service start --backend lite6_real --cameras ./cameras.toml
     homunculus serve --backend lite6_real --backend-arg ip=192.168.1.194
 
 Needs the `[lite6]` extra (`xarm-python-sdk`), imported only when this backend starts.
 
 Optional --backend-arg flags:
     ip=192.168.1.194              (controller address; the SDK talks TCP port 502)
-    camera=USB2.0_CAM1            (AVFoundation device name, or 'none' to disable)
-    camera_rotate=0               (0|90|180|270, clockwise, applied by ffmpeg before anything sees the image)
-    width=1280 height=960 fps=30  (camera capture format, before rotation)
+    interface=auto                (macOS network interface pinning; 'auto' or 'none')
     robot_id=lite6-real           (default: lite6-real)
-    calibration=/path/to/cal.json (optional RobotCalibration JSON; default $HOMUNCULUS_HOME/calibration/<robot_id>.json)
+    calibration=/path/to/cal.json (optional RobotCalibration JSON for joint range overrides)
     gripper=lite                  (lite: UFactory Gripper Lite open/close/stop operations; none: no gripper)
     gripper_pulse_s=0             (seconds to energize the gripper; 0 keeps it energized until stop)
     max_joint_speed=0.5           (rad/s, 0.05..3.14)
@@ -31,8 +29,8 @@ Safety defaults:
 - Every reading checks the controller's error and warning codes. A non-zero code makes every sample invalid, which
   fails running goals and refuses new ones until an operator runs `manage recover`.
 - stop() sends set_state(4): the controller drops its command queue and holds the arm where it is.
-- Service shutdown (`ExitStack` teardown) stops the arm if this backend enabled it, closes the camera, then
-  disconnects. It never disables the motors.
+- Service shutdown (`ExitStack` teardown) stops the arm if this backend enabled it, then disconnects. It never
+  disables the motors.
 """
 
 from __future__ import annotations
@@ -46,7 +44,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import threading
 import warnings
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -54,11 +51,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from homunculus.backends._camera import open_ffmpeg_camera
-from homunculus.kinematics import load_calibration, resolve_transform
+from homunculus.kinematics import load_calibration
 from homunculus.models import (
     BackendInfo,
-    CameraImage,
     ClockInfo,
     Contract,
     FrameTransform,
@@ -80,7 +75,6 @@ from homunculus.runtime import (
     BackendFacts,
     Clock,
     Feedback,
-    Frame,
     ResourceSpec,
     StartupError,
     SystemClock,
@@ -90,7 +84,6 @@ from homunculus.smooth import MODE0_SMOOTH_SHAPE, JointSmoothGoal, JointSmoothLi
 log = logging.getLogger(__name__)
 
 PERIOD_S = 0.05  # 20 Hz: each reading is four request/reply round trips to the controller
-VIDEO_FPS = 15.0
 
 # XCONF.Robot.Type.XARM6_X9 in xarm-python-sdk: what a Lite 6 controller reports as its device type.
 LITE6_DEVICE_TYPE = 9
@@ -181,14 +174,6 @@ class XArmLike(Protocol):
     def stop_lite6_gripper(self, sync: bool = True) -> int: ...
     def connect(self) -> None: ...
     def disconnect(self) -> None: ...
-
-
-class _CameraSource(Protocol):
-    device: str
-    width: int
-    height: int
-
-    def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]: ...
 
 
 # macOS IP_BOUND_IF: pins a socket to one network interface whatever the routing table says.
@@ -330,16 +315,6 @@ class _Reading:
     warn_code: int
 
 
-def _parse_int_arg(name: str, raw: str, *, low: int, high: int) -> int:
-    try:
-        value = int(raw)
-    except ValueError:
-        raise StartupError(f"lite6_real backend option {name}={raw!r} must be an integer") from None
-    if not low <= value <= high:
-        raise StartupError(f"lite6_real backend option {name}={value} is out of range ({low}..{high})")
-    return value
-
-
 def _parse_float_arg(name: str, raw: str, *, low: float, high: float) -> float:
     try:
         value = float(raw)
@@ -353,12 +328,6 @@ def _parse_float_arg(name: str, raw: str, *, low: float, high: float) -> float:
 def robots(
     ip: str = "192.168.1.194",
     interface: str = "auto",
-    camera: str = "USB2.0_CAM1",
-    camera_rotate: str = "0",
-    trim_bottom: str = "4",
-    width: str = "1280",
-    height: str = "960",
-    fps: str = "30",
     robot_id: str = "lite6-real",
     calibration: str = "",
     gripper: str = "lite",
@@ -369,9 +338,6 @@ def robots(
     max_tcp_acc: str = "0.5",
 ) -> dict[str, Backend]:
     """What `--backend lite6_real` serves."""
-    rotate = _parse_int_arg("camera_rotate", camera_rotate, low=0, high=270)
-    if rotate not in (0, 90, 180, 270):
-        raise StartupError(f"lite6_real backend option camera_rotate={rotate} must be 0, 90, 180 or 270")
     if gripper not in ("lite", "none"):
         raise StartupError(f"lite6_real backend option gripper={gripper!r} must be 'lite' or 'none'")
     limits = {
@@ -380,30 +346,16 @@ def robots(
         "max_tcp_speed": _parse_float_arg("max_tcp_speed", max_tcp_speed, low=0.005, high=0.5),
         "max_tcp_acc": _parse_float_arg("max_tcp_acc", max_tcp_acc, low=0.05, high=5.0),
     }
-    trim = _parse_int_arg("trim_bottom", trim_bottom, low=0, high=64)
-    width_int = _parse_int_arg("width", width, low=64, high=4096)
-    height_int = _parse_int_arg("height", height, low=64, high=4096)
-    fps_int = _parse_int_arg("fps", fps, low=1, high=120)
     pulse = _parse_float_arg("gripper_pulse_s", gripper_pulse_s, low=0, high=5)
-    cam_name = None if camera.strip().lower() in ("", "none", "off", "false") else camera.strip()
     cal_path = Path(calibration).expanduser().resolve() if calibration.strip() else None
     clock = SystemClock()
     with contextlib.ExitStack() as stack:
         arm = stack.enter_context(_open_xarm(ip.strip(), _pick_interface(ip.strip(), interface.strip())))
-        cam = (
-            stack.enter_context(
-                open_ffmpeg_camera(cam_name, width_int, height_int, fps_int, clock, rotate=rotate, trim_bottom=trim)
-            )
-            if cam_name is not None
-            else None
-        )
         backend = Lite6RealBackend(
             clock,
             arm,
             ip=ip.strip(),
             robot_id=robot_id,
-            camera=cam,
-            camera_rotate=rotate,
             calibration_path=cal_path,
             gripper=gripper == "lite",
             gripper_pulse_s=pulse,
@@ -415,6 +367,7 @@ def robots(
 
 class Lite6RealBackend(Backend):
     reports_goal_samples = False
+    rig_name = "lite6"
 
     def __init__(
         self,
@@ -423,8 +376,6 @@ class Lite6RealBackend(Backend):
         *,
         ip: str = "192.168.1.194",
         robot_id: str = "lite6-real",
-        camera: _CameraSource | None = None,
-        camera_rotate: int = 0,
         calibration_path: Path | None = None,
         gripper: bool = True,
         gripper_pulse_s: float = 0,
@@ -437,8 +388,6 @@ class Lite6RealBackend(Backend):
         self._arm = arm
         self._ip = ip
         self._robot_id = robot_id
-        self._camera = camera
-        self._camera_rotate = camera_rotate
         self._gripper = gripper
         self._gripper_pulse_s = gripper_pulse_s
         self._max_joint_speed = max_joint_speed
@@ -450,17 +399,11 @@ class Lite6RealBackend(Backend):
         self._started_host = clock.now()
         self._last = self._started_host
         self._time = 0.0
-        # What close() runs. adopt() adds the camera and connection that robots() opened, released after this stop.
+        # What close() runs. adopt() adds the connection that robots() opened, released after this stop.
         self._stack = contextlib.ExitStack()
 
         self._calibration, self._calibration_sha = load_calibration(robot_id, calibration_path)
         self._low, self._high = self._joint_ranges(self._calibration)
-        cam_cal = self._calibration.cameras.get("wrist_cam") if self._calibration else None
-        if cam_cal is not None and cam_cal.parent_frame not in ("world", "tcp"):
-            raise StartupError(
-                f"calibrated camera wrist_cam is mounted on {cam_cal.parent_frame!r}; "
-                "lite6_real knows the frames 'world' and 'tcp' (the controller's tool centre point)"
-            )
 
         code, version = arm.get_version()
         if code != 0:
@@ -472,8 +415,6 @@ class Lite6RealBackend(Backend):
         self._motion: _ArmMove | None = None
         self._still_for = 0.0
         self._fault: str | None = None
-        self._transforms_lock = threading.Lock()
-        self._latest_transforms: list[FrameTransform] = []
 
         first = self._read()
         if first is None:
@@ -481,7 +422,6 @@ class Lite6RealBackend(Backend):
         self._reading = first
         self._positions = list(first.positions)
         self._velocities = [0.0] * len(JOINTS)
-        self._latest_transforms = self._transforms(first)
         self._reconnect: float | Future[None] | Literal["recover"] | None = None
         self._connections = self._stack.enter_context(
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="lite6-connect")
@@ -715,22 +655,6 @@ class Lite6RealBackend(Backend):
                 ),
             )
         ]
-        if self._camera is not None:
-            cam_cal = (
-                "calibrated" if (self._calibration and "wrist_cam" in self._calibration.cameras) else "uncalibrated"
-            )
-            sensors.append(
-                SensorInfo(
-                    id="wrist_cam",
-                    kind="camera",
-                    provenance="sensed",
-                    description=(
-                        f"{self._camera.width}x{self._camera.height} RGB as JPEG from USB wrist camera "
-                        f"{self._camera.device!r}, turned {self._camera_rotate} deg clockwise ({cam_cal})"
-                    ),
-                    video_fps=float(getattr(self._camera, "fps", VIDEO_FPS)),
-                )
-            )
         management = [OperationSpec(name="recover", scope="live"), OperationSpec(name="motion.enable", scope="live")]
         if self._gripper:
             management += [
@@ -935,35 +859,6 @@ class Lite6RealBackend(Backend):
             return {"gripper_commanded": self._gripper_command, "measured": False}
         raise RobotError("unsupported_operation", f"lite6_real has no management operation {operation!r}")
 
-    def capture(self, sensor: str) -> list[Frame]:
-        if sensor != "wrist_cam" or self._camera is None:
-            raise RobotError("unsupported_sensor", f"no camera named {sensor!r}")
-        jpeg, captured_host = self._camera.latest()
-        capture_s = max(0.0, captured_host - self._started_host)
-        common: dict[str, Any] = {
-            "kind": "rgb",
-            "media_type": "image/jpeg",
-            "width": self._camera.width,
-            "height": self._camera.height,
-            "clock_id": "lite6_host",
-            "clock_epoch": self._world_id,
-            "capture_time_ns": str(round(capture_s * 1e9)),
-        }
-        cam_cal = self._calibration.cameras.get("wrist_cam") if self._calibration else None
-        if cam_cal is None:
-            return [Frame(image=CameraImage(**common, calibration="uncalibrated"), data=jpeg)]
-        with self._transforms_lock:
-            transforms = self._latest_transforms
-        cam_pose, _ = resolve_transform(transforms, "wrist_cam", "world")
-        image = CameraImage(
-            **common,
-            calibration="calibrated",
-            focal_px=list(cam_cal.focal_px),
-            principal_px=list(cam_cal.principal_px),
-            camera_pose=cam_pose,
-        )
-        return [Frame(image=image, data=jpeg)]
-
     @staticmethod
     def _tool_pose(reading: _Reading) -> tuple[list[float], list[float]]:
         x, y, z, roll, pitch, yaw = reading.tool_mm_rad
@@ -971,23 +866,11 @@ class Lite6RealBackend(Backend):
 
     def _transforms(self, reading: _Reading) -> list[FrameTransform]:
         position, xyzw = self._tool_pose(reading)
-        transforms = [
+        return [
             FrameTransform(
                 parent="world", child="tcp", position_m=position, orientation_xyzw=xyzw, calibration="nominal"
             )
         ]
-        cam_cal = self._calibration.cameras.get("wrist_cam") if self._calibration else None
-        if cam_cal is not None:
-            transforms.append(
-                FrameTransform(
-                    parent=cam_cal.parent_frame,
-                    child="wrist_cam",
-                    position_m=list(cam_cal.position_m),
-                    orientation_xyzw=list(cam_cal.orientation_xyzw),
-                    calibration="calibrated",
-                )
-            )
-        return transforms
 
     def advance(self) -> Feedback:
         now = self._clock.now()
@@ -1058,8 +941,6 @@ class Lite6RealBackend(Backend):
             activities[self._motion.activity_id] = ActivityStatus("executing")
 
         transforms = self._transforms(self._reading)
-        with self._transforms_lock:
-            self._latest_transforms = transforms
         position, xyzw = self._tool_pose(self._reading)
         values: dict[str, Any] = {
             "positions": dict(zip(JOINTS, self._positions, strict=True)),

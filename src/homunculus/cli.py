@@ -1261,7 +1261,7 @@ def list_rigs(args: argparse.Namespace) -> int:
     )
     _emit(
         args,
-        {"rigs": [{"name": name, "source": source, **rig.model_dump()} for name, (rig, source) in loaded.items()]},
+        {"rigs": [{**rig.model_dump(), "name": name, "source": source} for name, (rig, source) in loaded.items()]},
         text,
     )
     return OK
@@ -1355,6 +1355,203 @@ def install(args: argparse.Namespace) -> int:
     return OK if passed else FAILED
 
 
+def cameras_presets(args: argparse.Namespace) -> int:
+    from .cameras import LENS_PRESETS
+
+    rows = [
+        (
+            p.name,
+            f"{p.native_width}x{p.native_height}",
+            f"{p.native_fovx_deg:.1f} x {p.native_fovy_deg:.1f} deg",
+            "rgb+depth" if p.default_depth else "rgb",
+            p.description,
+        )
+        for p in LENS_PRESETS.values()
+    ]
+    doc = [
+        {
+            "name": p.name,
+            "native_resolution": [p.native_width, p.native_height],
+            "native_fovx_deg": p.native_fovx_deg,
+            "native_fovy_deg": p.native_fovy_deg,
+            "default_depth": p.default_depth,
+            "depth_range_m": list(p.depth_range_m),
+            "description": p.description,
+        }
+        for p in LENS_PRESETS.values()
+    ]
+    header = [("PRESET", "NATIVE", "FOV (H x V)", "MODALITY", "DESCRIPTION")]
+    _emit(args, doc, _columns(header + rows, indent=0))
+    return OK
+
+
+def cameras_init(args: argparse.Namespace) -> int:
+    from .cameras import CameraRig, CameraSpec, dumps_camera_rig_toml, save_camera_rig
+
+    if args.rig is None:
+        rig_doc = CameraRig(
+            version=1,
+            replace=bool(args.replace),
+            cameras={
+                "overhead": CameraSpec(
+                    role="robot",
+                    parent_frame="world",
+                    pos_m=[0.65, -0.35, 0.58],
+                    look_at_m=[0.28, 0.0, 0.05],
+                    resolution=[640, 480],
+                    preset="realsense_d435i_color",
+                    depth=True,
+                ),
+            },
+        )
+        header = "Starter portable homunculus cameras.toml — edit poses/presets or tune live in `homunculus studio`"
+    else:
+        folder = rigs.find(args.rig)
+        try:
+            from .backends.mujoco import MujocoBackend
+            from .studio_host import ManualClock
+        except ImportError as error:
+            raise StartupError(f"cannot inspect rig cameras: {error}\n{rigs.NEEDS_MUJOCO}") from None
+        scene_path = Path(args.scene).expanduser().resolve() if args.scene else None
+        with MujocoBackend(ManualClock(), folder, scene=scene_path, clock_mode="stepped") as backend:
+            rig_doc = backend.studio_camera_rig(replace=bool(args.replace))
+        header = (
+            f"Portable camera config extracted from rig {folder.name!r} — "
+            "pass with `--cameras` to MuJoCo, Studio, custom forks, or real backends"
+        )
+
+    if args.out is not None:
+        saved = save_camera_rig(rig_doc, Path(args.out), header_comment=header)
+        _emit(
+            args,
+            {"path": str(saved), "cameras": sorted(rig_doc.cameras), "replace": rig_doc.replace},
+            f"wrote {len(rig_doc.cameras)} camera(s) to {saved}",
+        )
+    else:
+        text = dumps_camera_rig_toml(rig_doc, header_comment=header)
+        _emit(args, rig_doc.model_dump(exclude_none=True), text.rstrip("\n"))
+    return OK
+
+
+def cameras_inspect(args: argparse.Namespace) -> int:
+    from .cameras import load_camera_rig, resolve_camera
+
+    rig_doc, sha = load_camera_rig(Path(args.path))
+    rows: list[tuple[str, ...]] = []
+    entries: list[dict[str, Any]] = []
+    for name, spec in rig_doc.cameras.items():
+        if not spec.enabled:
+            rows.append((name, "disabled", "-", "-", "-", "-", "-"))
+            entries.append({"name": name, "enabled": False})
+            continue
+        if spec.pos_m is None:
+            rows.append((name, spec.role, spec.parent_frame, "(partial override)", "-", "-", "-"))
+            entries.append({"name": name, "enabled": True, "partial_override": True})
+            continue
+        res = resolve_camera(name, spec)
+        intr = res.intrinsics
+        modality = f"rgb+depth ({res.depth_range_m[0]:.2f}..{res.depth_range_m[1]:.1f}m)" if res.depth else "rgb"
+        rows.append(
+            (
+                name,
+                res.role,
+                res.parent_frame,
+                f"{intr.width}x{intr.height}",
+                f"{intr.fovx_deg:.1f}x{intr.fovy_deg:.1f} (D {intr.fovd_deg:.1f})",
+                f"f=({intr.fx:.1f},{intr.fy:.1f}) c=({intr.cx:.1f},{intr.cy:.1f})",
+                modality,
+            )
+        )
+        entries.append(
+            {
+                "name": name,
+                "enabled": True,
+                "role": res.role,
+                "parent_frame": res.parent_frame,
+                "position_m": res.position_m,
+                "orientation_xyzw": res.orientation_xyzw,
+                "resolution": [intr.width, intr.height],
+                "focal_px": intr.focal_px,
+                "principal_px": intr.principal_px,
+                "fovx_deg": round(intr.fovx_deg, 2),
+                "fovy_deg": round(intr.fovy_deg, 2),
+                "fovd_deg": round(intr.fovd_deg, 2),
+                "depth": res.depth,
+                "depth_range_m": list(res.depth_range_m),
+                "calibration": res.calibration,
+            }
+        )
+    mode = "replace" if rig_doc.replace else "merge/override"
+    header = [("CAMERA", "ROLE", "PARENT", "RES", "FOV DEG (HxV)", "INTRINSICS PX", "MODALITY")]
+    text = f"mode: {mode}   sha256: {sha}\n" + (_columns(header + rows, indent=0) if rows else "(no cameras defined)")
+    payload = {
+        "path": str(Path(args.path).resolve()),
+        "sha256": sha,
+        "replace": rig_doc.replace,
+        "cameras": entries,
+    }
+    _emit(args, payload, text)
+    return OK
+
+
+def cameras_overlay(args: argparse.Namespace) -> int:
+    from .cameras import render_sim_over_real_overlay
+
+    folder = rigs.find(args.rig)
+    cameras_path = Path(args.cameras).expanduser().resolve() if args.cameras else None
+    scene_path = Path(args.scene).expanduser().resolve() if args.scene else None
+
+    if args.image is not None:
+        img_path = Path(args.image).expanduser().resolve()
+        if not img_path.is_file():
+            raise StartupError(f"real image file not found: {img_path}")
+        real_bytes = img_path.read_bytes()
+        joints: dict[str, float] = {}
+        if args.joints:
+            raw_j = Path(args.joints).read_text(encoding="utf-8") if Path(args.joints).is_file() else args.joints
+            try:
+                parsed = json.loads(raw_j)
+                if not isinstance(parsed, dict):
+                    raise ValueError("expected JSON object of {joint_name: value}")
+                joints = {str(k): float(v) for k, v in parsed.items()}
+            except (json.JSONDecodeError, TypeError, ValueError) as error:
+                raise UsageError(f"invalid --joints: {error}") from None
+    else:
+        store = TargetStore()
+        with RobotClient(store.get(args.target), on_change=store.save) as client:
+            obs = client.observe([args.camera])
+            rgb = next((img for img in obs.images if img.sensor == args.camera and img.kind == "rgb"), None)
+            if rgb is None:
+                raise ClientError(f"target camera {args.camera!r} returned no RGB frame")
+            _, real_bytes = client.image(rgb.handle)
+            joints = {}
+            for sample in obs.samples.values():
+                pos_map = sample.values.get("positions")
+                if isinstance(pos_map, dict):
+                    for k, v in pos_map.items():
+                        joints[str(k)] = float(v)
+
+    overlay_bytes, meta = render_sim_over_real_overlay(
+        real_bytes,
+        folder,
+        args.camera,
+        joints,
+        cameras_path=cameras_path,
+        scene=scene_path,
+        alpha=args.alpha,
+    )
+    out_path = Path(args.out).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(overlay_bytes)
+    payload = {**meta, "out": str(out_path), "joint_count": len(joints)}
+    _emit(
+        args,
+        payload,
+        f"wrote sim-over-real overlay ({meta['width']}x{meta['height']}, {len(joints)} joints) to {out_path}",
+    )
+    return OK
+
+
 def targets(args: argparse.Namespace) -> int:
     store = TargetStore()
     document = {
@@ -1424,6 +1621,9 @@ def _serve_options(args: argparse.Namespace) -> list[str]:
     """
     backend, backend_options = _backend(args)
     options = ["--backend", backend, "--port", str(args.port)]
+    cameras_arg = getattr(args, "cameras", None)
+    if cameras_arg is not None:
+        options += ["--cameras", str(Path(os.path.abspath(Path(cameras_arg).expanduser())))]
     for key, value in backend_options.items():
         options += ["--backend-arg", f"{key}={value}"]
     return options
@@ -1434,11 +1634,13 @@ def serve(args: argparse.Namespace) -> int:
     from .server import serve as run_service
 
     backend, options = _backend(args)
+    cameras_path = Path(os.path.abspath(Path(args.cameras).expanduser())) if getattr(args, "cameras", None) else None
     try:
         run_service(
             backend,
             options,
             Path(os.path.abspath(Path(args.home).expanduser())) if args.home else TargetStore().home / "service",
+            cameras=cameras_path,
             host=args.host,
             port=args.port,
             log_level=args.log_level,
@@ -1826,6 +2028,11 @@ def _parser() -> argparse.ArgumentParser:
             help="an option for the backend, such as robot_id=left for mujoco; repeat for more",
         )
         leaf.add_argument(
+            "--cameras",
+            metavar="PATH",
+            help="portable cameras.toml / .json camera rig to merge/override (or replace) on the backend",
+        )
+        leaf.add_argument(
             "--port", type=_port, default=0, metavar="N", help="port to listen on (default: any free port)"
         )
 
@@ -1928,6 +2135,36 @@ def _parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="save the cameras' pictures into DIR (default: $HOMUNCULUS_HOME/images, ~/.homunculus/images if unset)",
     )
+
+    cams = group("cameras", "Portable camera configs, lens presets & sim-over-real overlay.")
+    command(cams, "presets", cameras_presets, "List built-in real camera sensor/lens presets and native FOVs.")
+    leaf = command(cams, "init", cameras_init, "Generate a portable cameras.toml from a rig or starter template.")
+    leaf.add_argument(
+        "rig",
+        nargs="?",
+        metavar="RIG",
+        help="optional rig name or folder to extract cameras from (omit for a blank overhead starter template)",
+    )
+    leaf.add_argument("--scene", metavar="XML", help="optional task scene.xml to compose before extracting cameras")
+    leaf.add_argument("--out", metavar="PATH", help="write TOML/JSON to PATH instead of stdout")
+    leaf.add_argument(
+        "--replace",
+        action="store_true",
+        help="mark the generated file with replace = true so it replaces all base rig/scene cameras",
+    )
+    leaf = command(cams, "inspect", cameras_inspect, "Validate a cameras.toml and print resolved FOVs & intrinsics.")
+    leaf.add_argument("path", metavar="PATH", help="path to cameras.toml or cameras.json")
+    leaf = command(
+        cams, "overlay", cameras_overlay, "Blend MuJoCo robot edges onto a real camera photo to verify sim-real parity."
+    )
+    leaf.add_argument("rig", metavar="RIG", help="rig name or folder to render")
+    leaf.add_argument("--camera", required=True, type=_identifier, metavar="NAME", help="camera name in rig/cameras")
+    leaf.add_argument("--cameras", metavar="PATH", help="portable cameras.toml to apply before rendering")
+    leaf.add_argument("--scene", metavar="XML", help="optional task scene.xml")
+    leaf.add_argument("--image", metavar="PATH", help="real camera photo (omit to capture live from --target)")
+    leaf.add_argument("--joints", metavar="JSON_OR_PATH", help="joint positions JSON or file (with --image)")
+    leaf.add_argument("--alpha", type=float, default=0.45, help="sim blend weight 0..1 (default: 0.45)")
+    leaf.add_argument("--out", required=True, metavar="PATH", help="output overlay JPEG path")
 
     leaf = command(commands, "connect", connect, "Add the robots of a running service as targets.")
     leaf.add_argument("url", nargs="?", metavar="URL", help="service URL, for example http://127.0.0.1:8000")
@@ -2244,6 +2481,7 @@ def _parser() -> argparse.ArgumentParser:
             "shed",
             "studio",
             "rigs",
+            "cameras",
             "install",
             "check",
             "targets",

@@ -1,19 +1,17 @@
-"""Real SO-101 hardware backend for homunculus: Feetech STS3215 serial bus + macOS AVFoundation wrist camera.
+"""Real SO-101 hardware backend for homunculus: Feetech STS3215 serial bus.
 
-Serve directly or as a background daemon:
+Serve directly or as a background daemon (attach cameras via `body.toml` or `--cameras cameras.toml`):
 
-    homunculus service start --backend so101_real
+    homunculus service start --backend so101_real --cameras ./cameras.toml
     homunculus serve --backend so101_real --backend-arg port=/dev/cu.usbmodem58FA0921681
 
 Optional --backend-arg flags:
     port=/dev/cu.usbmodem...      (auto-detected on macOS if omitted)
-    camera=USB2.0_CAM1            (AVFoundation device name, or 'none' to disable)
     robot_id=so101-real           (default: so101-real)
-    calibration=/path/to/cal.json (optional RobotCalibration JSON; default $HOMUNCULUS_HOME/calibration/<robot_id>.json)
+    calibration=/path/to/cal.json (optional RobotCalibration JSON for joint/gripper overrides)
     baud=1000000                  (default: 1000000)
     torque_limit=750              (100..1000, default: 750 = 75% max torque)
     max_speed_ticks=1200          (hardware speed cap in ticks/s, default: 1200 ~ 1.84 rad/s)
-    width=640 height=480 fps=30   (camera capture format)
 
 Safety defaults:
 - Torque starts OFF at boot so the arm does not twitch when the service starts.
@@ -22,7 +20,7 @@ Safety defaults:
 - Arm (5 DOF) and gripper (1 DOF) are separate concurrent resources: arm moves and arm stops never
   release the gripper's clamping preload.
 - `Runtime` owns all motion verdicts (`reports_goal_samples = False`).
-- Service shutdown (`ExitStack` teardown) disables torque before closing the serial bus and camera.
+- Service shutdown (`ExitStack` teardown) disables torque before closing the serial bus.
 """
 
 from __future__ import annotations
@@ -44,24 +42,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, Self
 
-from homunculus.backends._camera import open_ffmpeg_camera
 from homunculus.grasp import GripperGraspGoal, GripperGraspLimits
-from homunculus.kinematics import ModelKinematics, load_calibration, resolve_transform
+from homunculus.kinematics import ModelKinematics, load_calibration
 from homunculus.models import (
     BackendInfo,
-    CameraImage,
     ClockInfo,
     Contract,
-    FrameTransform,
     GripperWidthGoal,
     GripperWidthLimits,
     JointLimit,
     JointTrajectoryGoal,
     JointTrajectoryLimits,
     OperationSpec,
-    Pose,
     ProfileBinding,
-    RobotCalibration,
     RobotError,
     Sample,
     SensorInfo,
@@ -74,7 +67,6 @@ from homunculus.runtime import (
     BackendFacts,
     Clock,
     Feedback,
-    Frame,
     ResourceSpec,
     StartupError,
     SystemClock,
@@ -106,7 +98,6 @@ _RAD_PER_TICK = (2.0 * math.pi) / _TICKS_PER_REV
 _TICK_PER_RAD = _TICKS_PER_REV / (2.0 * math.pi)
 
 PERIOD_S = 0.02  # 50 Hz control loop
-VIDEO_FPS = 15.0
 
 # Default SO-101 hinge-to-gap linear approximation until per-unit calibration overrides it.
 _DEFAULT_GRIPPER_EMPTY_RAD = -0.10
@@ -160,14 +151,6 @@ class _ServoBus(Protocol):
     def ping(self, servo_id: int, timeout_s: float = 0.025) -> bool: ...
     def read_regs(self, servo_id: int, addr: int, count: int, timeout_s: float = 0.02) -> bytes | None: ...
     def sync_write(self, addr: int, items: Sequence[tuple[int, bytes]]) -> None: ...
-
-
-class _CameraSource(Protocol):
-    device: str
-    width: int
-    height: int
-
-    def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]: ...
 
 
 class _STS3215Bus:
@@ -334,7 +317,7 @@ _ArmActivity = _ArmTrajectoryMotion | _ArmSmoothMotion | _ArmPoseMotion | _Holdi
 _GripperActivity = _GripperMotion | _HoldingGoal
 
 
-def _load_so101_kinematics(calibration: RobotCalibration | None) -> ModelKinematics | None:
+def _load_so101_kinematics() -> ModelKinematics | None:
     try:
         import mujoco
         import mujoco_menagerie
@@ -350,9 +333,7 @@ def _load_so101_kinematics(calibration: RobotCalibration | None) -> ModelKinemat
         mj_model,
         joint_names=[s.name for s in _ALL_SERVOS],
         tool_frame="gripperframe",
-        camera_names=("wrist_cam",),
         calibration="nominal",
-        camera_overrides=calibration.cameras if calibration else None,
     )
 
 
@@ -368,26 +349,18 @@ def _parse_int_arg(name: str, raw: str, *, low: int, high: int) -> int:
 
 def robots(
     port: str = "",
-    camera: str = "USB2.0_CAM1",
     robot_id: str = "so101-real",
     calibration: str = "",
     baud: str = "1000000",
     torque_limit: str = "750",
     max_speed_ticks: str = "1200",
-    width: str = "640",
-    height: str = "480",
-    fps: str = "30",
 ) -> dict[str, Backend]:
     """What `--backend so101_real` serves."""
     clock = SystemClock()
     baud_int = _parse_int_arg("baud", baud, low=9600, high=2_000_000)
     torque_int = _parse_int_arg("torque_limit", torque_limit, low=100, high=1000)
     speed_int = _parse_int_arg("max_speed_ticks", max_speed_ticks, low=100, high=3000)
-    width_int = _parse_int_arg("width", width, low=64, high=4096)
-    height_int = _parse_int_arg("height", height, low=64, high=4096)
-    fps_int = _parse_int_arg("fps", fps, low=1, high=120)
     resolved_port = port.strip() or _detect_port(baud_int, clock)
-    cam_name = None if camera.strip().lower() in ("", "none", "off", "false") else camera.strip()
     cal_path = Path(calibration).expanduser().resolve() if calibration.strip() else None
     return {
         robot_id: SO101RealBackend(
@@ -395,19 +368,16 @@ def robots(
             port=resolved_port,
             robot_id=robot_id,
             baud=baud_int,
-            camera_device=cam_name,
             calibration_path=cal_path,
             torque_limit=torque_int,
             max_speed_ticks=speed_int,
-            cam_width=width_int,
-            cam_height=height_int,
-            cam_fps=fps_int,
         )
     }
 
 
 class SO101RealBackend(Backend):
     reports_goal_samples = False
+    rig_name = "so101"
 
     def __init__(
         self,
@@ -416,15 +386,10 @@ class SO101RealBackend(Backend):
         port: str = "",
         robot_id: str = "so101-real",
         baud: int = 1_000_000,
-        camera_device: str | None = "USB2.0_CAM1",
         calibration_path: Path | None = None,
         torque_limit: int = 750,
         max_speed_ticks: int = 1200,
-        cam_width: int = 640,
-        cam_height: int = 480,
-        cam_fps: int = 30,
         bus: _ServoBus | None = None,
-        camera: _CameraSource | None = None,
         kinematics: ModelKinematics | None = None,
     ) -> None:
         self._clock = clock
@@ -486,8 +451,6 @@ class SO101RealBackend(Backend):
         self._gripper_motion: _GripperActivity | None = None
         self._arm_still_for = 0.0
         self._gripper_still_for = 0.0
-        self._transforms_lock = threading.Lock()
-        self._latest_transforms: list[FrameTransform] = []
 
         with contextlib.ExitStack() as stack:
             if bus is None:
@@ -506,27 +469,10 @@ class SO101RealBackend(Backend):
                 )
             self._read_all(initial=True)
 
-            if camera is not None:
-                self._camera: _CameraSource | None = camera
-            elif camera_device is not None:
-                self._camera = stack.enter_context(
-                    open_ffmpeg_camera(camera_device, cam_width, cam_height, cam_fps, clock)
-                )
-            else:
-                self._camera = None
-
             self._reference = list(self._positions)
             self._reference_velocity = [0.0] * count
             self._reference_acceleration = [0.0] * count
-            self._kinematics = kinematics if kinematics is not None else _load_so101_kinematics(self._calibration)
-            cam_cal = self._calibration.cameras.get("wrist_cam") if self._calibration else None
-            if cam_cal is not None and cam_cal.parent_frame != "world" and self._kinematics is None:
-                raise StartupError(
-                    f"calibrated camera wrist_cam is mounted on {cam_cal.parent_frame!r}, "
-                    "which requires MuJoCo kinematics to resolve into 'world'"
-                )
-            if self._kinematics is not None:
-                self._latest_transforms = self._kinematics.forward(self._all_positions_map())
+            self._kinematics = kinematics if kinematics is not None else _load_so101_kinematics()
 
             self._arm_limits = JointTrajectoryLimits(
                 profile="joints.trajectory/1",
@@ -763,22 +709,6 @@ class SO101RealBackend(Backend):
                 ),
             ),
         ]
-        if self._camera is not None:
-            cam_cal = (
-                "calibrated" if (self._calibration and "wrist_cam" in self._calibration.cameras) else "uncalibrated"
-            )
-            sensors.append(
-                SensorInfo(
-                    id="wrist_cam",
-                    kind="camera",
-                    provenance="sensed",
-                    description=(
-                        f"{self._camera.width}x{self._camera.height} RGB as JPEG from USB wrist camera "
-                        f"{self._camera.device!r} ({cam_cal})"
-                    ),
-                    video_fps=VIDEO_FPS,
-                )
-            )
         revisions = {"robot_description": "so101_real/sts3215", "port": self._port}
         if self._calibration_sha is not None:
             revisions["calibration_sha256"] = self._calibration_sha
@@ -899,51 +829,6 @@ class SO101RealBackend(Backend):
             return {"torque_enabled": True}
         raise RobotError("unsupported_operation", f"so101_real has no management operation {operation!r}")
 
-    def capture(self, sensor: str) -> list[Frame]:
-        if sensor != "wrist_cam" or self._camera is None:
-            raise RobotError("unsupported_sensor", f"no camera named {sensor!r}")
-        jpeg, captured_host = self._camera.latest()
-        capture_s = max(0.0, captured_host - self._started_host)
-        w, h = self._camera.width, self._camera.height
-        cam_cal = self._calibration.cameras.get("wrist_cam") if self._calibration else None
-        if cam_cal is None:
-            image = CameraImage(
-                kind="rgb",
-                media_type="image/jpeg",
-                width=w,
-                height=h,
-                clock_id="so101_host",
-                clock_epoch=self._world_id,
-                capture_time_ns=str(round(capture_s * 1e9)),
-                calibration="uncalibrated",
-            )
-            return [Frame(image=image, data=jpeg)]
-
-        if cam_cal.parent_frame == "world":
-            cam_pose = Pose(
-                frame_id="world",
-                position_m=list(cam_cal.position_m),
-                orientation_xyzw=list(cam_cal.orientation_xyzw),
-            )
-        else:
-            with self._transforms_lock:
-                transforms = self._latest_transforms
-            cam_pose, _ = resolve_transform(transforms, "wrist_cam", "world")
-        image = CameraImage(
-            kind="rgb",
-            media_type="image/jpeg",
-            width=w,
-            height=h,
-            clock_id="so101_host",
-            clock_epoch=self._world_id,
-            capture_time_ns=str(round(capture_s * 1e9)),
-            calibration="calibrated",
-            focal_px=list(cam_cal.focal_px),
-            principal_px=list(cam_cal.principal_px),
-            camera_pose=cam_pose,
-        )
-        return [Frame(image=image, data=jpeg)]
-
     def advance(self) -> Feedback:
         now = self._clock.now()
         dt = max(0.0, now - self._last)
@@ -1042,8 +927,6 @@ class SO101RealBackend(Backend):
         all_pos = self._all_positions_map()
         kin_snap = self._kinematics.snapshot(all_pos) if self._kinematics is not None else None
         transforms = kin_snap.transforms if kin_snap is not None else []
-        with self._transforms_lock:
-            self._latest_transforms = transforms
         arm_values: dict[str, Any] = {
             "positions": dict(zip(self._arm_names, self._positions[:5], strict=True)),
             "velocities": dict(zip(self._arm_names, self._velocities[:5], strict=True)),

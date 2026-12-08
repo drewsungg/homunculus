@@ -10,6 +10,7 @@ import contextlib
 import hmac
 import importlib
 import importlib.metadata
+import importlib.util
 import inspect
 import json
 import logging
@@ -33,8 +34,10 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import __version__
+from . import __version__, rigs
 from . import absorb as absorb_mod
+from .backends._camera import CameraSet
+from .cameras import CameraRig, load_camera_rig
 from .journal import DemoStart, Journal, JournalInUse, lock_directory
 from .models import (
     ERROR_STATUS,
@@ -62,7 +65,7 @@ from .models import (
     VideoLink,
 )
 from .rigs import NEEDS_MUJOCO
-from .runtime import Backend, Frame, Principal, Runtime, StartupError
+from .runtime import Backend, Clock, Frame, Principal, Runtime, StartupError, SystemClock
 
 log = logging.getLogger(__name__)
 
@@ -515,7 +518,7 @@ def _invalid_request(errors: list[dict[str, Any]]) -> RobotError:
 
 def load_backends(backend: str, options: dict[str, str]) -> dict[str, Backend]:
     """The robots a service offers: robot IDs mapped to backends, from a built-in name, an installed
-    `homunculus.backends` entry point, or `MODULE:FUNCTION`.
+    `homunculus.backends` entry point, `MODULE:FUNCTION`, or `path/to/file.py:FUNCTION`.
 
     The function is called with the --backend-arg options as keyword arguments, all strings, and returns the
     mapping. Its module loads only now, so a backend's dependencies are needed only when it is chosen.
@@ -533,15 +536,29 @@ def load_backends(backend: str, options: dict[str, str]) -> dict[str, Backend]:
         raise StartupError(
             f"--backend {backend!r} is neither {', '.join(available)} nor MODULE:FUNCTION, such as my_robot:robots"
         )
-    try:
-        module = importlib.import_module(module_name)
-    except ImportError as error:
-        hint = (
-            NEEDS_MUJOCO
-            if backend == "mujoco"
-            else "the module must be importable here: install it, or run from its directory with PYTHONPATH=."
-        )
-        raise StartupError(f"cannot load the {backend} backend: {error}\n{hint}") from None
+    file_candidate = Path(module_name).expanduser()
+    if module_name.endswith(".py") or file_candidate.is_file():
+        resolved = file_candidate.resolve()
+        if not resolved.is_file():
+            raise StartupError(f"backend file not found: {resolved}")
+        spec = importlib.util.spec_from_file_location(f"_homunculus_user_{secrets.token_hex(4)}", resolved)
+        if spec is None or spec.loader is None:
+            raise StartupError(f"cannot import backend module from {resolved}")
+        module = importlib.util.module_from_spec(spec)
+        parent = str(resolved.parent)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        spec.loader.exec_module(module)
+    else:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError as error:
+            hint = (
+                NEEDS_MUJOCO
+                if backend == "mujoco"
+                else "the module must be importable here: install it, or run from its directory with PYTHONPATH=."
+            )
+            raise StartupError(f"cannot load the {backend} backend: {error}\n{hint}") from None
     factory = getattr(module, function, None)
     if not callable(factory):
         raise StartupError(f"{module_name} has no function named {function!r}")
@@ -555,6 +572,50 @@ def load_backends(backend: str, options: dict[str, str]) -> dict[str, Backend]:
     if not isinstance(robots, dict) or not all(isinstance(robot, Backend) for robot in robots.values()):
         raise StartupError(f"{path} must return a dict of robot IDs to Backend instances")
     return robots
+
+
+def open_attached_cameras(
+    robot: Backend,
+    *,
+    cameras_path: Path | None,
+    stack: contextlib.ExitStack,
+    clock: Clock | None = None,
+) -> CameraSet | None:
+    """Attach external physical cameras from the robot's absorbed `body.toml` and/or `--cameras PATH`.
+
+    Simulated backends (`physics == "simulated"`) render their cameras inside the simulator and are left alone.
+    """
+    facts = robot.describe()
+    if facts.info.physics == "simulated":
+        return None
+    layers: list[CameraRig] = []
+    if robot.rig_name is not None:
+        try:
+            rig = rigs.load(rigs.find(robot.rig_name))
+        except StartupError:
+            rig = None
+        if rig is not None and rig.cameras:
+            layers.append(rig.camera_rig())
+    cameras_sha: str | None = None
+    if cameras_path is not None:
+        explicit_rig, cameras_sha = load_camera_rig(cameras_path)
+        layers.append(explicit_rig)
+    if not layers:
+        return None
+    clk = clock or SystemClock()
+    clock_id = facts.clocks[0].id if facts.clocks else "host_monotonic"
+    world_id = facts.world_id or "world"
+    cam_set = stack.enter_context(
+        CameraSet(
+            camera_layers=layers,
+            clock=clk,
+            clock_id=clock_id,
+            world_id=world_id,
+            started_host=clk.now(),
+            cameras_sha=cameras_sha,
+        )
+    )
+    return cam_set or None
 
 
 class HomeInUse(Exception):
@@ -589,6 +650,7 @@ def serve(
     backend_options: dict[str, str],
     home: Path,
     *,
+    cameras: Path | None = None,
     host: str = "127.0.0.1",
     port: int = 0,
     log_level: str = "warning",
@@ -639,12 +701,16 @@ def serve(
         if host not in ("127.0.0.1", "localhost"):
             log.warning("listening on %s without TLS: tokens and commands cross the network in clear text", host)
         url = f"http://{host}:{listener.getsockname()[1]}"
-        backends = load_backends(backend, backend_options)
+        effective_options = dict(backend_options)
+        if cameras is not None and backend == "mujoco" and "cameras" not in effective_options:
+            effective_options["cameras"] = str(cameras)
+        backends = load_backends(backend, effective_options)
         for robot in backends.values():
             resources.enter_context(robot)
-        runtimes = {
-            rid: Runtime(rid, robot, journal, boot_id=boot_id, limits=limits) for rid, robot in backends.items()
-        }
+        runtimes = {}
+        for rid, robot in backends.items():
+            attached = open_attached_cameras(robot, cameras_path=cameras, stack=resources)
+            runtimes[rid] = Runtime(rid, robot, journal, boot_id=boot_id, limits=limits, cameras=attached)
         description = {
             "url": url,
             "pid": os.getpid(),

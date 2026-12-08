@@ -97,6 +97,25 @@ def home_dir(home: Path | None = None) -> Path:
     return Path(env).expanduser().resolve() if env else (Path.home() / ".homunculus").resolve()
 
 
+def bodies_dir(home: Path | None = None) -> Path:
+    return home_dir(home) / "bodies"
+
+
+def list_data_bodies(home: Path | None = None) -> dict[str, Path]:
+    """Return `{name: resolved_folder}` for declarative data bodies absorbed into `$HOMUNCULUS_HOME/bodies/`."""
+    root = bodies_dir(home)
+    if not root.is_dir():
+        return {}
+    found: dict[str, Path] = {}
+    for entry in sorted(root.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        target = entry.resolve()
+        if target.is_dir() and ((target / "body.toml").is_file() or (target / "rig.toml").is_file()):
+            found[entry.name.lower()] = target
+    return found
+
+
 def overlay_dir(home: Path | None = None) -> Path:
     return home_dir(home) / "plugins" / f"py{sys.version_info.major}.{sys.version_info.minor}"
 
@@ -157,31 +176,25 @@ def find_catalog_entry(name: str, cat: Catalog | None = None) -> BodyEntry | Non
     return None
 
 
-def hint_for_backend(backend: str) -> str | None:
+def _hint(attr: str, value: str) -> str | None:
     cat = load_catalog()
-    key = backend.strip().lower()
+    key = value.strip().lower()
     for entry in cat.bodies.values():
-        if any(b.lower() == key for b in entry.backends):
+        if any(item.lower() == key for item in getattr(entry, attr)):
             return f"run: homunculus absorb {entry.name}"
     return None
+
+
+def hint_for_backend(backend: str) -> str | None:
+    return _hint("backends", backend)
 
 
 def hint_for_rig(rig: str) -> str | None:
-    cat = load_catalog()
-    key = rig.strip().lower()
-    for entry in cat.bodies.values():
-        if any(r.lower() == key for r in entry.rigs):
-            return f"run: homunculus absorb {entry.name}"
-    return None
+    return _hint("rigs", rig)
 
 
 def hint_for_command(command: str) -> str | None:
-    cat = load_catalog()
-    key = command.strip().lower()
-    for entry in cat.bodies.values():
-        if any(c.lower() == key for c in entry.commands):
-            return f"run: homunculus absorb {entry.name}"
-    return None
+    return _hint("commands", command)
 
 
 def load_command(name: str) -> Callable[[list[str]], int]:
@@ -287,6 +300,26 @@ def list_bodies(home: Path | None = None) -> list[BodyStatus]:
                 description="External absorbed plugin",
             )
         )
+    for body_name, folder in sorted(list_data_bodies(home).items()):
+        if body_name in {s.name.lower() for s in statuses}:
+            continue
+        manifest = folder / "body.toml" if (folder / "body.toml").is_file() else folder / "rig.toml"
+        try:
+            desc = str(tomllib.loads(manifest.read_text(encoding="utf-8")).get("description", "Absorbed robot body"))
+        except (OSError, tomllib.TOMLDecodeError):
+            desc = "Absorbed robot body"
+        statuses.append(
+            BodyStatus(
+                name=body_name,
+                package=body_name,
+                absorbed=True,
+                source="body",
+                backends=[],
+                rigs=[body_name],
+                commands=[],
+                description=desc,
+            )
+        )
     return statuses
 
 
@@ -341,6 +374,55 @@ def _uninstall_from_overlay(overlay: Path, package: str) -> None:
     _run_installer([str(py), "-m", "pip", "uninstall", "-y", package])
 
 
+def _absorb_data_body(folder: Path, *, sim: bool, home: Path | None) -> AbsorbResult:
+    """Register a declarative `body.toml` / `rig.toml` robot folder into `$HOMUNCULUS_HOME/bodies/` (zero venv)."""
+    from . import rigs as rigs_mod
+
+    resolved = folder.resolve()
+    rig = rigs_mod.load(resolved)
+    body_name = (rig.name or resolved.name).strip().lower()
+    if not body_name or "/" in body_name or any(ch.isspace() for ch in body_name):
+        raise StartupError(f"invalid body name {body_name!r} in {resolved}")
+
+    root = bodies_dir(home)
+    root.mkdir(parents=True, exist_ok=True)
+    link = root / body_name
+    if link.is_symlink() or link.is_file():
+        link.unlink()
+    elif link.is_dir():
+        shutil.rmtree(link)
+    link.symlink_to(resolved)
+
+    sim_checks: dict[str, list[dict[str, Any]]] = {}
+    if sim:
+        try:
+            from .backends.mujoco import check as check_rig
+        except ImportError as error:
+            raise StartupError(f"cannot run --sim rig check: {error}\n{rigs_mod.NEEDS_MUJOCO}") from None
+        steps = check_rig(resolved, home_dir(home) / "images")
+        sim_checks[body_name] = [{"name": s.name, "passed": s.passed, "detail": s.detail} for s in steps]
+
+    return AbsorbResult(
+        name=body_name,
+        package=body_name,
+        source=str(resolved),
+        editable=True,
+        overlay=str(root),
+        backends=[],
+        rigs=[body_name],
+        commands=[],
+        sim_checks=sim_checks,
+    )
+
+
+def _is_data_body_dir(path: Path) -> bool:
+    return (
+        path.is_dir()
+        and not (path / "pyproject.toml").is_file()
+        and ((path / "body.toml").is_file() or (path / "rig.toml").is_file())
+    )
+
+
 def absorb(
     target: str,
     *,
@@ -348,7 +430,16 @@ def absorb(
     source: str | None = None,
     home: Path | None = None,
 ) -> AbsorbResult:
-    """Download/install an embodiment plugin into `$HOMUNCULUS_HOME/plugins/py<X.Y>` and activate it."""
+    """Absorb a declarative robot body folder (`body.toml` + URDF/MJCF) or Python embodiment plugin."""
+    if source is not None:
+        local = Path(source).expanduser()
+        if _is_data_body_dir(local):
+            return _absorb_data_body(local, sim=sim, home=home)
+    elif _is_direct_source(target):
+        local = Path(target).expanduser()
+        if _is_data_body_dir(local):
+            return _absorb_data_body(local, sim=sim, home=home)
+
     cat = load_catalog()
     entry = find_catalog_entry(target, cat)
     editable = False
@@ -437,7 +528,17 @@ def absorb(
 
 
 def shed(target: str, *, home: Path | None = None) -> ShedResult:
-    """Remove a previously absorbed embodiment plugin from the overlay environment."""
+    """Remove a previously absorbed declarative body or embodiment plugin."""
+    body_key = target.strip().lower()
+    root = bodies_dir(home)
+    body_link = root / body_key
+    if body_link.is_symlink() or body_link.exists():
+        if body_link.is_symlink() or body_link.is_file():
+            body_link.unlink()
+        else:
+            shutil.rmtree(body_link)
+        return ShedResult(name=body_key, package=body_key, overlay=str(root))
+
     cat = load_catalog()
     entry = find_catalog_entry(target, cat)
     package = entry.package if entry is not None else target

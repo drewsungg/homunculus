@@ -26,7 +26,9 @@ from homunculus_so101.backend import (
 from PIL import Image
 
 from homunculus import rigs
+from homunculus.backends._camera import CameraSet
 from homunculus.backends.mujoco import MujocoBackend
+from homunculus.cameras import CameraRig, CameraSpec, camera_rig_from_calibration, load_camera_rig, save_camera_rig
 from homunculus.cli import main as cli_main
 from homunculus.client import TargetStore
 from homunculus.grasp import GripperGraspGoal
@@ -157,20 +159,28 @@ def test_missing_servo_fails_startup_cleanly() -> None:
     clock = ManualClock()
     bus = FakeSTS3215Bus(missing_ids={4})
     with pytest.raises(StartupError, match=r"4 \(wrist_flex\)"):
-        SO101RealBackend(clock, bus=bus, camera=None, camera_device=None)
+        SO101RealBackend(clock, bus=bus)
 
 
 def test_runtime_owns_verdict_droop_fails_early_and_gripper_keeps_preload(tmp_path: Path) -> None:
     clock = ManualClock()
     # Gripper holds an object at 0.30 rad; elbow_flex droops by +0.12 rad (> 0.08 rad goal_tolerance).
     bus = FakeSTS3215Bus(droop_rad={"elbow_flex": 0.12}, gripper_object_rad=0.30)
-    cam = FakeCamera(clock)
+    uncal_rig = CameraRig(cameras={"wrist_cam": CameraSpec(role="robot", calibration="uncalibrated")})
     with (
         Journal(tmp_path / "j.sqlite", "boot-real") as journal,
-        SO101RealBackend(clock, bus=bus, camera=cam, camera_device=None) as backend,
+        SO101RealBackend(clock, bus=bus) as backend,
+        CameraSet(
+            camera_layers=[uncal_rig],
+            clock=clock,
+            clock_id="so101_host",
+            world_id="w0",
+            started_host=clock.now(),
+            injected_sources={"wrist_cam": FakeCamera(clock)},
+        ) as cam_set,
     ):
         assert backend.reports_goal_samples is False
-        runtime = Runtime("so101-real", backend, journal, boot_id="boot-real", clock=clock)
+        runtime = Runtime("so101-real", backend, journal, boot_id="boot-real", clock=clock, cameras=cam_set)
         ctx = runtime.describe().context_id
         ses = runtime.open_session(CLIENT, SessionOpen(request_id="s1", context_id=ctx)).session_id
 
@@ -267,12 +277,19 @@ def test_calibrated_so101_real_publishes_camera_pose_and_calibration_sha(tmp_pat
     cal_path.write_text(cal.model_dump_json(), encoding="utf-8")
 
     bus = FakeSTS3215Bus()
-    cam = FakeCamera(clock)
     with (
         Journal(tmp_path / "j.sqlite", "boot-cal") as journal,
-        SO101RealBackend(clock, bus=bus, camera=cam, camera_device=None, calibration_path=cal_path) as backend,
+        SO101RealBackend(clock, bus=bus, calibration_path=cal_path) as backend,
+        CameraSet(
+            camera_layers=[camera_rig_from_calibration(cal)],
+            clock=clock,
+            clock_id="so101_host",
+            world_id="w0",
+            started_host=clock.now(),
+            injected_sources={"wrist_cam": FakeCamera(clock)},
+        ) as cam_set,
     ):
-        runtime = Runtime("so101-real", backend, journal, boot_id="boot-cal", clock=clock)
+        runtime = Runtime("so101-real", backend, journal, boot_id="boot-cal", clock=clock, cameras=cam_set)
         desc = runtime.describe()
         assert "calibration_sha256" in desc.revisions
         obs = runtime.observe(["wrist_cam"])
@@ -293,7 +310,7 @@ def test_paired_sim_vs_real_identical_cli_trajectory_and_diff(
         Journal(tmp_path / "sim.sqlite", "boot-sim") as sim_journal,
         Journal(tmp_path / "real.sqlite", "boot-real") as real_journal,
         MujocoBackend(SystemClock(), rigs.find("so101"), smooth=True) as sim_backend,
-        SO101RealBackend(SystemClock(), bus=bus, camera=None, camera_device=None) as real_backend,
+        SO101RealBackend(SystemClock(), bus=bus) as real_backend,
     ):
         sim_rt = Runtime("so101", sim_backend, sim_journal, boot_id="boot-sim")
         real_rt = Runtime("so101-real", real_backend, real_journal, boot_id="boot-real")
@@ -351,7 +368,7 @@ def test_so101_real_tool_pose_delta_and_idle_serial_silence(tmp_path: Path) -> N
     bus = FakeSTS3215Bus(gripper_object_rad=0.45)
     with (
         Journal(tmp_path / "j.sqlite", "boot-pose") as journal,
-        SO101RealBackend(clock, bus=bus, camera=None, camera_device=None) as backend,
+        SO101RealBackend(clock, bus=bus) as backend,
     ):
         runtime = Runtime("so101-real", backend, journal, boot_id="boot-pose", clock=clock)
         ctx = runtime.describe().context_id
@@ -425,7 +442,7 @@ def test_so101_real_teardown_survives_torque_off_oserror(tmp_path: Path, caplog:
     bus = FakeSTS3215Bus()
     with (
         caplog.at_level("WARNING"),
-        SO101RealBackend(clock, bus=bus, camera=None, camera_device=None) as backend,
+        SO101RealBackend(clock, bus=bus) as backend,
     ):
         backend.manage("torque.on", {})
         assert bus.torque_enabled[1] is True
@@ -436,15 +453,15 @@ def test_so101_real_teardown_survives_torque_off_oserror(tmp_path: Path, caplog:
 def test_so101_real_refuses_out_of_range_safety_args() -> None:
     """robots() rejects out-of-range torque_limit and max_speed_ticks instead of silently clamping."""
     with pytest.raises(StartupError, match="torque_limit=50 is out of range"):
-        so101_real.robots(port="/dev/cu.usbmodemFAKE", camera="none", torque_limit="50")
+        so101_real.robots(port="/dev/cu.usbmodemFAKE", torque_limit="50")
     with pytest.raises(StartupError, match="max_speed_ticks=9999 is out of range"):
-        so101_real.robots(port="/dev/cu.usbmodemFAKE", camera="none", max_speed_ticks="9999")
+        so101_real.robots(port="/dev/cu.usbmodemFAKE", max_speed_ticks="9999")
     with pytest.raises(StartupError, match="must be an integer"):
-        so101_real.robots(port="/dev/cu.usbmodemFAKE", camera="none", torque_limit="fast")
+        so101_real.robots(port="/dev/cu.usbmodemFAKE", torque_limit="fast")
 
 
 def test_so101_real_failed_read_suppresses_open_loop_writes_and_capture_is_thread_safe(tmp_path: Path) -> None:
-    """Failed bus reads never write Goal_Position open-loop, and concurrent capture()+advance() never race."""
+    """Failed bus reads never write Goal_Position open-loop, and concurrent observe()+tick() never race."""
     clock = ManualClock()
     cal = RobotCalibration(
         cameras={
@@ -457,21 +474,24 @@ def test_so101_real_failed_read_suppresses_open_loop_writes_and_capture_is_threa
             )
         }
     )
-    cal_path = tmp_path / "cal.json"
-    cal_path.write_text(cal.model_dump_json(), encoding="utf-8")
 
     bus = FakeSTS3215Bus()
-    cam = FakeCamera(clock)
     with (
         Journal(tmp_path / "j.sqlite", "boot-safe") as journal,
-        SO101RealBackend(clock, bus=bus, camera=cam, camera_device=None, calibration_path=cal_path) as backend,
+        SO101RealBackend(clock, bus=bus) as backend,
+        CameraSet(
+            camera_layers=[camera_rig_from_calibration(cal)],
+            clock=clock,
+            clock_id="so101_host",
+            world_id="w0",
+            started_host=clock.now(),
+            injected_sources={"wrist_cam": FakeCamera(clock)},
+        ) as cam_set,
     ):
-        runtime = Runtime("so101-real", backend, journal, boot_id="boot-safe", clock=clock)
+        runtime = Runtime("so101-real", backend, journal, boot_id="boot-safe", clock=clock, cameras=cam_set)
         ctx = runtime.describe().context_id
         ses = runtime.open_session(CLIENT, SessionOpen(request_id="s1", context_id=ctx)).session_id
 
-        # Start an arm trajectory, flush activation so it is genuinely executing, then inject serial read failures
-        # and verify zero Goal_Position writes occur open-loop while reads are failing.
         goal = runtime.submit_goal(
             CLIENT,
             GoalSubmit(
@@ -495,7 +515,7 @@ def test_so101_real_failed_read_suppresses_open_loop_writes_and_capture_is_threa
         assert fb.samples["arm"].valid is False
         assert bus.goal_writes == writes_before_fault
 
-        # Restore reads and hammer capture() from a worker thread while advance() runs IK on the main thread.
+        # Restore reads and hammer observe(["wrist_cam"]) from a worker thread while tick() runs on the main thread.
         bus.fail_reads = False
         errors: list[BaseException] = []
         stop = threading.Event()
@@ -503,9 +523,9 @@ def test_so101_real_failed_read_suppresses_open_loop_writes_and_capture_is_threa
         def capture_worker() -> None:
             try:
                 while not stop.is_set():
-                    frames = backend.capture("wrist_cam")
-                    assert frames[0].image.camera_pose is not None
-                    assert frames[0].image.camera_pose.frame_id == "world"
+                    obs = runtime.observe(["wrist_cam"])
+                    assert obs.images[0].camera_pose is not None
+                    assert obs.images[0].camera_pose.frame_id == "world"
             except BaseException as exc:
                 errors.append(exc)
 
@@ -514,7 +534,7 @@ def test_so101_real_failed_read_suppresses_open_loop_writes_and_capture_is_threa
         try:
             for _ in range(40):
                 clock.t += 0.02
-                backend.advance()
+                runtime.tick()
         finally:
             stop.set()
             thread.join(timeout=5.0)
@@ -532,3 +552,66 @@ def test_so101_plugin_rig_passes_check_and_has_smooth_enabled_by_default(tmp_pat
     assert rig.smooth is True
     steps = check(rig_folder, tmp_path / "images")
     assert all(step.passed for step in steps), steps
+
+
+def test_runtime_attaches_portable_cameras_toml_to_so101_real(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOMUNCULUS_HOME", str(tmp_path / "home"))
+    clock = SystemClock()
+    bus = FakeSTS3215Bus()
+    cam_file = save_camera_rig(
+        CameraRig(
+            replace=True,
+            cameras={
+                "overhead": CameraSpec(
+                    role="robot",
+                    parent_frame="world",
+                    pos_m=[0.55, -0.25, 0.50],
+                    look_at_m=[0.20, 0.0, 0.05],
+                    resolution=[640, 480],
+                    preset="logitech_c920",
+                    calibration="calibrated",
+                ),
+                "wrist_cam": CameraSpec(
+                    role="robot",
+                    parent_frame="gripper",
+                    pos_m=[0.0, 0.03, 0.02],
+                    orientation_xyzw=[0.0, 0.0, 0.0, 1.0],
+                    resolution=[640, 480],
+                    focal_px=[500.0, 500.0],
+                    principal_px=[320.0, 240.0],
+                    calibration="calibrated",
+                ),
+            },
+        ),
+        tmp_path / "cameras.toml",
+    )
+    loaded_rig, sha = load_camera_rig(cam_file)
+    with (
+        Journal(tmp_path / "real.sqlite", "boot-so101-cams") as journal,
+        SO101RealBackend(clock, bus=bus) as backend,
+        CameraSet(
+            camera_layers=[loaded_rig],
+            clock=clock,
+            clock_id="so101_host",
+            world_id="w0",
+            started_host=clock.now(),
+            injected_sources={"overhead": FakeCamera(clock), "wrist_cam": FakeCamera(clock)},
+            cameras_sha=sha,
+        ) as cam_set,
+    ):
+        runtime = Runtime("so101-real", backend, journal, boot_id="boot-so101-cams", clock=clock, cameras=cam_set)
+        runtime.tick()
+        desc = runtime.describe()
+        assert {"overhead", "wrist_cam"} <= {s.id for s in desc.sensors if s.kind == "camera"}
+        assert {"world", "overhead", "wrist_cam"} <= set(desc.frames)
+        assert desc.revisions["cameras_sha256"] == sha
+        obs = runtime.observe(["overhead", "wrist_cam"])
+        imgs = {img.sensor: img for img in obs.images}
+        assert set(imgs) == {"overhead", "wrist_cam"}
+        assert imgs["overhead"].camera_pose is not None
+        assert imgs["overhead"].camera_pose.position_m == pytest.approx([0.55, -0.25, 0.50], abs=1e-4)
+        assert imgs["wrist_cam"].camera_pose is not None
+        assert imgs["wrist_cam"].camera_pose.frame_id == "world"
+

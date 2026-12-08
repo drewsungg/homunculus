@@ -56,6 +56,27 @@ def quat_to_mat(xyzw: Sequence[float]) -> list[list[float]]:
     ]
 
 
+def mat3_to_xyzw(m: Sequence[Sequence[float]]) -> list[float]:
+    """Convert a 3x3 proper rotation matrix into a unit [x, y, z, w] quaternion."""
+    m00, m01, m02 = float(m[0][0]), float(m[0][1]), float(m[0][2])
+    m10, m11, m12 = float(m[1][0]), float(m[1][1]), float(m[1][2])
+    m20, m21, m22 = float(m[2][0]), float(m[2][1]), float(m[2][2])
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        w, x, y, z = 0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        s = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        w, x, y, z = (m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s
+    elif m11 > m22:
+        s = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        w, x, y, z = (m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s
+    else:
+        s = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        w, x, y, z = (m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s
+    return _normalize_quat((x, y, z, w))
+
+
 def quat_mul(a: Sequence[float], b: Sequence[float]) -> list[float]:
     ax, ay, az, aw = a
     bx, by, bz, bw = b
@@ -212,13 +233,14 @@ def project(
     return u, v, seen[2]
 
 
-def _camera_ray(
+def camera_ray(
     pixel_uv: Sequence[float],
     image: CameraImage,
     *,
-    transforms: Sequence[FrameTransform],
-    out_frame: str | None,
+    transforms: Sequence[FrameTransform] = (),
+    out_frame: str | None = None,
 ) -> tuple[list[float], list[float]]:
+    """Return `(origin_m, ray_dir)` in `out_frame` (default: camera pose frame) for pixel `(u, v)`."""
     focal, principal, cam_pose = _require_calibrated(image)
     u, v = float(pixel_uv[0]), float(pixel_uv[1])
     ray_cam = [(u - principal[0]) / focal[0], (v - principal[1]) / focal[1], 1.0]
@@ -249,10 +271,10 @@ def unproject(
     if depth_m is not None:
         if depth_m <= 0:
             raise RobotError("invalid_request", f"depth_m must be positive, got {depth_m:g}")
-        origin, ray_out = _camera_ray(pixel_uv, image, transforms=transforms, out_frame=out_frame)
+        origin, ray_out = camera_ray(pixel_uv, image, transforms=transforms, out_frame=out_frame)
         return [o + depth_m * d for o, d in zip(origin, ray_out, strict=True)]
     if plane_z is not None:
-        origin, ray_out = _camera_ray(pixel_uv, image, transforms=transforms, out_frame=out_frame)
+        origin, ray_out = camera_ray(pixel_uv, image, transforms=transforms, out_frame=out_frame)
         if abs(ray_out[2]) < 1e-9:
             raise RobotError("invalid_request", "camera ray is parallel to the horizontal plane")
         scale = (plane_z - origin[2]) / ray_out[2]
@@ -322,6 +344,7 @@ class ModelKinematics:
         joint_names: Sequence[str],
         tool_frame: str | None = None,
         camera_names: Sequence[str] = (),
+        camera_ids: Mapping[str, int] | None = None,
         calibration: CalibrationStatus = "sim_exact",
         camera_overrides: Mapping[str, CameraCalibration] | None = None,
     ) -> None:
@@ -351,32 +374,49 @@ class ModelKinematics:
             except ValueError as error:
                 raise StartupError(str(error)) from None
 
-        # Robot bodies to publish in the live transform tree: every body owning a robot joint,
-        # every ancestor up to world, plus the tool body and any camera parent body.
-        body_ids: set[int] = set()
+        self._base_body_ids: set[int] = set()
         for jid in self._joint_ids.values():
-            body_ids.add(int(mj_model.jnt_bodyid[jid]))
+            self._base_body_ids.add(int(mj_model.jnt_bodyid[jid]))
         if self._tool is not None:
-            body_ids.add(int(mj_model.site_bodyid[self._tool.id]) if self._tool.is_site else self._tool.id)
-        self._cameras: list[_CameraMount] = []
-        for cname in camera_names:
-            cid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_CAMERA, cname)
-            if cid >= 0:
-                parent_bid = int(mj_model.cam_bodyid[cid])
-                self._cameras.append(_CameraMount(cname, int(cid), parent_bid))
-                body_ids.add(parent_bid)
+            self._base_body_ids.add(
+                int(mj_model.site_bodyid[self._tool.id]) if self._tool.is_site else self._tool.id
+            )
         for ov in self._camera_overrides.values():
             bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, ov.parent_frame)
             if bid >= 0:
-                body_ids.add(int(bid))
+                self._base_body_ids.add(int(bid))
 
-        chain: set[int] = set()
-        for bid in body_ids:
-            cur = bid
-            while cur > 0:
-                chain.add(cur)
-                cur = int(mj_model.body_parentid[cur])
-        self._body_chain = sorted(chain)
+        resolved_ids: dict[str, int] = {}
+        if camera_ids is not None:
+            resolved_ids = {name: int(cid) for name, cid in camera_ids.items() if int(cid) >= 0}
+        else:
+            for cname in camera_names:
+                cid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_CAMERA, cname)
+                if cid >= 0:
+                    resolved_ids[cname] = int(cid)
+        self._cameras: list[_CameraMount] = []
+        self._body_chain: list[int] = []
+        self.set_cameras(resolved_ids)
+
+    def set_cameras(self, camera_ids: Mapping[str, int]) -> None:
+        """Update tracked `(camera_name -> cam_id)` mounts and recompute the published parent body chain."""
+        with self._lock:
+            mj_model = self._model
+            body_ids = set(self._base_body_ids)
+            mounts: list[_CameraMount] = []
+            for cname, cid in camera_ids.items():
+                if 0 <= int(cid) < mj_model.ncam:
+                    parent_bid = int(mj_model.cam_bodyid[int(cid)])
+                    mounts.append(_CameraMount(cname, int(cid), parent_bid))
+                    body_ids.add(parent_bid)
+            chain: set[int] = set()
+            for bid in body_ids:
+                cur = bid
+                while cur > 0:
+                    chain.add(cur)
+                    cur = int(mj_model.body_parentid[cur])
+            self._cameras = mounts
+            self._body_chain = sorted(chain)
 
     def _lookup_target(self, frame: str) -> _ModelTarget:
         import mujoco

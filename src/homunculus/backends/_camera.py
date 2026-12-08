@@ -1,21 +1,27 @@
-"""Shared on-demand macOS AVFoundation camera capture via FFmpeg.
+"""Core external camera runtime: lazy AVFoundation capture, deterministic undistortion, and `CameraSet`.
 
-Used by physical hardware backends (such as SO-101 and Lite 6) so they share one lazy, stall-aware
-capture implementation without spawning FFmpeg until the first snapshot or video stream request.
+Owned by `homunculus` core (`Runtime` / `server.py`) so physical hardware motor drivers never import
+FFmpeg, manage USB cameras, or duplicate camera-frame plumbing.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import select
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-from typing import Self
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, Self
 
-from ..models import RobotError
-from ..runtime import Clock, StartupError
+from ..cameras import DEFAULT_RESOLUTION, CameraDevice, CameraRig, ResolvedCamera, merge_camera_rigs, resolve_camera
+from ..kinematics import resolve_transform
+from ..models import CameraImage, FrameTransform, Pose, RobotError, SensorInfo
+from ..runtime import Clock, Frame, StartupError
 
 # ffmpeg filters that turn the sensor image clockwise by the given angle.
 _ROTATE_FILTERS = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}
@@ -196,8 +202,270 @@ def open_ffmpeg_camera(
         raise StartupError(f"trim_bottom={trim_bottom} must be in 0..{height - 1}")
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
-        raise StartupError("ffmpeg is required for wrist camera capture (install with `brew install ffmpeg`)")
+        raise StartupError("ffmpeg is required for camera capture (install with `brew install ffmpeg`)")
     cmd = ffmpeg_camera_command(ffmpeg, device, width, height, fps, rotate, trim_bottom, quality=quality)
     kept_h = height - trim_bottom
     out_w, out_h = (kept_h, width) if rotate in (90, 270) else (width, kept_h)
     return FFmpegCamera(device, out_w, out_h, fps, clock, cmd)
+
+
+class CameraSource(Protocol):
+    """Minimal frame source implemented by `FFmpegCamera` and unit test fakes."""
+
+    device: str
+    width: int
+    height: int
+
+    def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]: ...
+
+
+def open_camera_device(device: CameraDevice, resolution: tuple[int, int], clock: Clock) -> FFmpegCamera:
+    """Open a physical camera described by `CameraDevice`."""
+    raw_w, raw_h = tuple(device.capture_resolution) if device.capture_resolution is not None else resolution
+    return open_ffmpeg_camera(
+        device.source,
+        raw_w,
+        raw_h,
+        device.fps,
+        clock,
+        rotate=device.rotate_deg,
+        trim_bottom=device.trim_bottom_px,
+        quality=device.quality,
+    )
+
+
+class UndistortCamera:
+    """Deterministic pure-NumPy Brown-Conrady bilinear undistortion keeping exact `(focal_px, principal_px)`."""
+
+    def __init__(
+        self,
+        inner: CameraSource,
+        focal_px: Sequence[float],
+        principal_px: Sequence[float],
+        distortion: Sequence[float],
+    ) -> None:
+        import numpy as np
+
+        self._inner = inner
+        self.device = inner.device
+        self.width = int(inner.width)
+        self.height = int(inner.height)
+        fx, fy = float(focal_px[0]), float(focal_px[1])
+        cx, cy = float(principal_px[0]), float(principal_px[1])
+        coeffs = [float(c) for c in distortion]
+        k1 = coeffs[0] if len(coeffs) > 0 else 0.0
+        k2 = coeffs[1] if len(coeffs) > 1 else 0.0
+        p1 = coeffs[2] if len(coeffs) > 2 else 0.0
+        p2 = coeffs[3] if len(coeffs) > 3 else 0.0
+        k3 = coeffs[4] if len(coeffs) > 4 else 0.0
+        self.focal_px: list[float] = [fx, fy]
+        self.principal_px: list[float] = [cx, cy]
+
+        us = np.arange(self.width, dtype=np.float32)
+        vs = np.arange(self.height, dtype=np.float32)
+        uu, vv = np.meshgrid(us, vs)
+        x = (uu - cx) / fx
+        y = (vv - cy) / fy
+        r2 = x * x + y * y
+        radial = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
+        xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        self._map_x = (xd * fx + cx).astype(np.float32)
+        self._map_y = (yd * fy + cy).astype(np.float32)
+
+    def latest(self, timeout_s: float = 3.0) -> tuple[bytes, float]:
+        import numpy as np
+        from PIL import Image
+
+        jpeg, ts = self._inner.latest(timeout_s=timeout_s)
+        arr = np.asarray(Image.open(io.BytesIO(jpeg)).convert("RGB"))
+        h, w, _ = arr.shape
+        mx, my = self._map_x, self._map_y
+        valid = (mx >= 0.0) & (mx <= w - 1.001) & (my >= 0.0) & (my <= h - 1.001)
+        x0 = np.clip(np.floor(mx).astype(np.int32), 0, w - 2)
+        y0 = np.clip(np.floor(my).astype(np.int32), 0, h - 2)
+        wx = np.clip(mx - x0, 0.0, 1.0)[..., None]
+        wy = np.clip(my - y0, 0.0, 1.0)[..., None]
+        top = arr[y0, x0] * (1.0 - wx) + arr[y0, x0 + 1] * wx
+        bot = arr[y0 + 1, x0] * (1.0 - wx) + arr[y0 + 1, x0 + 1] * wx
+        out = np.clip(top * (1.0 - wy) + bot * wy, 0.0, 255.0).astype(np.uint8)
+        remapped = np.where(valid[..., None], out, 0)
+        buf = io.BytesIO()
+        Image.fromarray(remapped, mode="RGB").save(buf, format="JPEG", quality=90)
+        return buf.getvalue(), ts
+
+
+@dataclass(frozen=True)
+class _BoundCamera:
+    name: str
+    role: Literal["robot", "spectator"]
+    source: CameraSource
+    resolved: ResolvedCamera | None  # None when calibration == "uncalibrated" without pose
+
+
+class CameraSet:
+    """Core multi-camera attachment owned by `Runtime` / `serve()` for any non-simulated backend.
+
+    Consumes the same portable `CameraRig` layers as `MujocoBackend` (supporting merge/override,
+    `enabled = false`, and `replace = true`), opens `[device]` streams lazily under one `ExitStack`,
+    applies deterministic Brown-Conrady undistortion when `distortion` is set, and produces uniform
+    `SensorInfo`, `FrameTransform`, and `CameraImage` observations.
+    """
+
+    def __init__(
+        self,
+        *,
+        camera_layers: Sequence[CameraRig],
+        clock: Clock,
+        clock_id: str,
+        world_id: str,
+        started_host: float,
+        injected_sources: Mapping[str, CameraSource] = (),
+        video_fps: float = 15.0,
+        cameras_sha: str | None = None,
+    ) -> None:
+        self._clock_id = clock_id
+        self._world_id = world_id
+        self._started_host = started_host
+        self._video_fps = video_fps
+        self.cameras_sha = cameras_sha
+        self._stack = contextlib.ExitStack()
+        self._cameras: dict[str, _BoundCamera] = {}
+
+        merged = CameraRig(version=1, replace=False, cameras={})
+        for layer in camera_layers:
+            merged = merge_camera_rigs(merged, layer)
+
+        try:
+            for name, spec in merged.cameras.items():
+                if not spec.enabled:
+                    continue
+                src: CameraSource | None = injected_sources.get(name)
+                if src is None and spec.device is not None:
+                    res_wh = tuple(spec.resolution) if spec.resolution is not None else DEFAULT_RESOLUTION
+                    src = self._stack.enter_context(open_camera_device(spec.device, res_wh, clock))
+                if src is None:
+                    continue
+                if spec.calibration == "uncalibrated" and spec.pos_m is None:
+                    self._cameras[name] = _BoundCamera(name=name, role=spec.role, source=src, resolved=None)
+                    continue
+                try:
+                    resolved = resolve_camera(name, spec)
+                except ValueError as error:
+                    raise StartupError(f"camera {name!r}: {error}") from None
+                if resolved.distortion:
+                    src = UndistortCamera(
+                        src, resolved.intrinsics.focal_px, resolved.intrinsics.principal_px, resolved.distortion
+                    )
+                self._cameras[name] = _BoundCamera(name=name, role=resolved.role, source=src, resolved=resolved)
+        except BaseException:
+            self._stack.close()
+            raise
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._stack.close()
+
+    def __bool__(self) -> bool:
+        return bool(self._cameras)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._cameras
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._cameras)
+
+    def validate_parent_frames(self, known_frames: set[str]) -> None:
+        """Fail fast at startup if any posed camera mounts on a frame the backend does not publish."""
+        for cam in self._cameras.values():
+            if cam.resolved is not None and cam.resolved.parent_frame not in known_frames:
+                allowed = ", ".join(sorted(known_frames))
+                raise StartupError(
+                    f"camera {cam.name!r} is mounted on {cam.resolved.parent_frame!r}; known frames: {allowed}"
+                )
+
+    def camera_frames(self) -> list[str]:
+        """Robot cameras with a valid pose (usable as `--frame <camera>` motion frames)."""
+        return [
+            cam.name
+            for cam in self._cameras.values()
+            if cam.role == "robot" and cam.resolved is not None and cam.resolved.calibration != "uncalibrated"
+        ]
+
+    def transforms(self) -> list[FrameTransform]:
+        """Static parent -> camera edges for every posed camera in this set."""
+        out: list[FrameTransform] = []
+        for cam in self._cameras.values():
+            res = cam.resolved
+            if res is None or res.calibration == "uncalibrated":
+                continue
+            out.append(
+                FrameTransform(
+                    parent=res.parent_frame,
+                    child=cam.name,
+                    position_m=list(res.position_m),
+                    orientation_xyzw=list(res.orientation_xyzw),
+                    calibration=res.calibration,
+                )
+            )
+        return out
+
+    def sensor_infos(self) -> list[SensorInfo]:
+        infos: list[SensorInfo] = []
+        for cam in self._cameras.values():
+            cal_state = cam.resolved.calibration if cam.resolved is not None else "uncalibrated"
+            kind: Literal["camera", "spectator_camera"] = "camera" if cam.role == "robot" else "spectator_camera"
+            infos.append(
+                SensorInfo(
+                    id=cam.name,
+                    kind=kind,
+                    provenance="sensed",
+                    description=(
+                        f"{cam.source.width}x{cam.source.height} RGB as JPEG from device {cam.source.device!r} "
+                        f"({cal_state})"
+                    ),
+                    video_fps=self._video_fps,
+                )
+            )
+        return infos
+
+    def capture(self, sensor: str, transforms: Sequence[FrameTransform]) -> list[Frame]:
+        cam = self._cameras.get(sensor)
+        if cam is None:
+            raise RobotError("unsupported_sensor", f"no camera named {sensor!r}")
+        jpeg, captured_host = cam.source.latest()
+        capture_s = max(0.0, captured_host - self._started_host)
+        common: dict[str, Any] = {
+            "kind": "rgb",
+            "media_type": "image/jpeg",
+            "width": cam.source.width,
+            "height": cam.source.height,
+            "clock_id": self._clock_id,
+            "clock_epoch": self._world_id,
+            "capture_time_ns": str(round(capture_s * 1e9)),
+        }
+        res = cam.resolved
+        if res is None or res.calibration == "uncalibrated":
+            return [Frame(image=CameraImage(**common, calibration="uncalibrated"), data=jpeg)]
+        if res.parent_frame == "world":
+            cam_pose = Pose(
+                frame_id="world",
+                position_m=list(res.position_m),
+                orientation_xyzw=list(res.orientation_xyzw),
+            )
+        else:
+            cam_pose, _ = resolve_transform(transforms, sensor, "world")
+        image = CameraImage(
+            **common,
+            calibration=res.calibration,
+            focal_px=list(res.intrinsics.focal_px),
+            principal_px=list(res.intrinsics.principal_px),
+            camera_pose=cam_pose,
+        )
+        return [Frame(image=image, data=jpeg)]

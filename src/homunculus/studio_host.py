@@ -15,6 +15,8 @@ from pydantic import Field
 
 from .models import Model, Observation, Pose
 
+STUDIO_CAMERA_SLOT_PREFIX = "_studio_cam_slot_"
+
 
 class ManualClock:
     """Deterministic clock advanced explicitly by stepped execution loops (checks and Studio)."""
@@ -47,6 +49,7 @@ class StudioCapabilities(Model):
     has_grader: bool = False
     has_anchors: bool = False
     has_perturbations: bool = False
+    has_cameras: bool = False
     clock_mode: Literal["stepped", "realtime"] = "realtime"
 
 
@@ -115,6 +118,23 @@ class StudioHost(Protocol):
         joint_positions: Mapping[str, float] | None = None,
     ) -> PreviewResult:
         """Solve non-mutating kinematic preview into caller-owned `dst` MjData and return preview status."""
+        ...
+
+    def studio_cameras(self, preview_data: Any = None) -> dict[str, Any]:
+        """Return live active cameras, parent frames, lens presets, and free dynamic slots."""
+        ...
+
+    def studio_camera_rig(self, *, replace: bool = False) -> Any:
+        """Build a portable `CameraRig` representing every currently active camera."""
+        ...
+
+    def studio_check_visibility(
+        self,
+        point_world_m: Sequence[float],
+        *,
+        preview_data: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Check visibility, FOV margin, depth range, and raycast occlusion of `point_world_m`."""
         ...
 
 

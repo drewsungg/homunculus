@@ -1,19 +1,14 @@
-"""Rigs: the robot bodies the MuJoCo backend serves.
+"""Robot body manifests (`body.toml` / `rig.toml`): geometry, control groups, and cameras in one file.
 
-A rig is a folder that holds `rig.toml` and the MJCF model it names. rig.toml says what MJCF does not: where the
-robot's own files come from, which joints are the arm and the gripper, which cameras are the robot's own, and
-which cameras are fixed to the robot's bodies. A rig is data. Nothing in it runs.
+A body is a folder that holds `body.toml` (or `rig.toml`) and the MJCF (`.xml`) or URDF (`.urdf`) model it
+names. One manifest says what URDF/MJCF alone does not: where the robot's files come from, which joints are
+the arm and gripper, optional home pose, and the robot's own cameras (shared across MuJoCo, Studio, and real
+hardware via `homunculus.cameras.CameraSpec`). A body is pure data — zero Python required for sim & Studio.
 
-Built-in demo rigs live beside this file (`panda`, `ur5e`) and work out of the box. Additional embodiment rigs
-are discovered from installed `homunculus.rigs` entry points (installed via `homunculus absorb <body-name>`).
-A rig of your own can also be named directly by its path: `homunculus demo start ./my-arm`.
-
-`menagerie` names a robot in MuJoCo Menagerie. The `mujoco-menagerie` package downloads its files, checks them,
-and pins them to one revision; the backend loads them beside the rig's own files, so the rig's model can
-`<include>` them. A rig without `menagerie` holds every file its model needs.
-
-This module reads rigs and nothing more, so `homunculus rigs` works without MuJoCo. backends/mujoco.py loads
-and checks them.
+Built-in demo bodies live beside this file (`panda`, `ur5e`). Absorbed bodies come from either:
+- `$HOMUNCULUS_HOME/bodies/<name>` (declarative folders absorbed with `homunculus absorb ./my-urdf-arm`), or
+- installed `homunculus.rigs` entry points (SDK plugins absorbed with `homunculus absorb lite6`).
+A local body folder can also be named directly by its path: `homunculus demo start ./my-arm`.
 """
 
 from __future__ import annotations
@@ -27,26 +22,18 @@ from typing import Annotated
 from pydantic import Field, ValidationError
 
 from .. import absorb as absorb_mod
+from ..cameras import CameraRig, CameraSpec
 from ..models import Model
 from ..runtime import StartupError
 
 SHIPPED = Path(__file__).parent
 RIG_ENTRY_POINTS = absorb_mod.RIG_ENTRY_POINTS
+MANIFEST_FILENAMES = ("body.toml", "rig.toml")
 # What to do when MuJoCo is not installed, for every command that needs it.
 NEEDS_MUJOCO = (
     "rigs and the mujoco backend need homunculus's `mujoco` extra, for example:\n"
     '  uv tool install "homunculus[mujoco] @ git+https://github.com/kyle-compute/homunculus"'
 )
-
-
-class Mount(Model):
-    """A camera fixed to one of the robot's bodies, in that body's frame, as MuJoCo states a camera."""
-
-    camera: str
-    body: str
-    pos: list[float] = Field(min_length=3, max_length=3)
-    quat: list[float] = Field(min_length=4, max_length=4)  # w x y z; the camera looks along its -z, with y up
-    fovy: float = Field(gt=0, lt=180)  # vertical field of view, in degrees
 
 
 class BodyTransform(Model):
@@ -58,26 +45,42 @@ class BodyTransform(Model):
 
 
 class Rig(Model):
-    """What rig.toml holds."""
+    """Declarative robot embodiment manifest (`body.toml` or `rig.toml`)."""
 
+    name: str | None = None  # optional explicit body name for `homunculus absorb ./my-robot`
     description: str
     menagerie: str | None = None  # the MuJoCo Menagerie robot whose files load beside this folder's
-    model: str = Field(pattern=r"^[^/]+$")  # an MJCF file in this folder, not in a folder below it
+    model: str = Field(pattern=r"^[^/]+$")  # MJCF (.xml) or URDF (.urdf) file in this folder
     arm: list[str] = Field(min_length=1)
+    gripper: list[str] = []  # finger joints that slide; none means the rig has no gripper.width/1
+    home: dict[str, float] = {}  # optional home joint positions (used when synthesizing a `home` keyframe)
     smooth: bool = False  # bind joints.smooth/1 by default when served by the MuJoCo backend
     arm_gravity_feedforward: bool = False
     collision_hulls: dict[str, Annotated[str, Field(pattern=r"^[\w.-]+\.json$")]] = {}
     body_transform: list[BodyTransform] = []
-    gripper: list[str] = []  # finger joints that slide; none means the rig has no gripper.width/1
-    cameras: list[str] = []  # the model cameras that are the robot's own; the others are for spectators
-    mount: list[Mount] = []
+    cameras: dict[str, CameraSpec] = {}  # unified camera specs (sim, Studio, and physical [device] bindings)
     tool_site: str | None = None  # optional site or body for tool.pose.linear/1 and live TF
     tool_joints: list[str] = []  # optional subset of arm joints driven by IK (default: all arm joints)
+
+    def camera_rig(self) -> CameraRig:
+        return CameraRig(version=1, replace=False, cameras=dict(self.cameras))
+
+    def robot_camera_names(self) -> list[str]:
+        return [name for name, spec in self.cameras.items() if spec.enabled and spec.role == "robot"]
+
+
+def manifest_path(folder: Path) -> Path | None:
+    """Return `body.toml` (preferred) or `rig.toml` inside `folder`, or None."""
+    for filename in MANIFEST_FILENAMES:
+        candidate = folder / filename
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def shipped_names() -> list[str]:
     """The built-in demo rigs that ship with homunculus."""
-    return sorted(path.parent.name for path in SHIPPED.glob("*/rig.toml"))
+    return sorted(p.name for p in SHIPPED.iterdir() if p.is_dir() and manifest_path(p) is not None)
 
 
 def plugin_rigs() -> dict[str, Path]:
@@ -93,7 +96,7 @@ def plugin_rigs() -> dict[str, Path]:
             folder = Path(str(ref))
         except Exception:
             continue
-        if (folder / "rig.toml").is_file():
+        if manifest_path(folder) is not None:
             found[name] = folder.resolve()
     return found
 
@@ -101,13 +104,15 @@ def plugin_rigs() -> dict[str, Path]:
 def catalog() -> dict[str, tuple[Path, str]]:
     """All available named rigs mapped to `(folder, source)` where source is `'demo'` or `'absorbed'`."""
     out: dict[str, tuple[Path, str]] = {name: (SHIPPED / name, "demo") for name in shipped_names()}
+    for name, folder in absorb_mod.list_data_bodies().items():
+        out.setdefault(name, (folder, "absorbed"))
     for name, folder in plugin_rigs().items():
         out.setdefault(name, (folder, "absorbed"))
     return out
 
 
 def names() -> list[str]:
-    """All built-in demo rigs and absorbed plugin rigs."""
+    """All built-in demo rigs and absorbed bodies/plugin rigs."""
     return sorted(catalog())
 
 
@@ -119,8 +124,8 @@ def find(rig: str) -> Path:
     """
     if "/" in rig or rig.startswith("."):
         folder = Path(rig).expanduser().resolve()
-        if not (folder / "rig.toml").is_file():
-            raise StartupError(f"{folder} is not a rig: it has no rig.toml")
+        if manifest_path(folder) is None:
+            raise StartupError(f"{folder} is not a rig: it has no body.toml or rig.toml")
         return folder
     available = catalog()
     key = rig.lower()
@@ -131,15 +136,17 @@ def find(rig: str) -> Path:
         raise StartupError(f"rig {rig!r} is not absorbed yet — {hint}")
     raise StartupError(
         f"no rig named {rig!r}; available rigs: {', '.join(sorted(available))}. "
-        f"Run `homunculus absorb` to install embodiment plugins, or pass a rig path such as ./{rig}"
+        f"Run `homunculus absorb` to install embodiment bodies/plugins, or pass a folder path such as ./{rig}"
     )
 
 
 def load(folder: Path) -> Rig:
-    """Read a rig folder's rig.toml. A file the backend could not use is refused here, with the reason."""
-    path = folder / "rig.toml"
+    """Read a body folder's `body.toml` or `rig.toml`. Invalid manifests are refused with the reason."""
+    path = manifest_path(folder)
+    if path is None:
+        raise StartupError(f"{folder} is not a rig: it has no body.toml or rig.toml")
     try:
-        return Rig.model_validate(tomllib.loads(path.read_text()))
+        return Rig.model_validate(tomllib.loads(path.read_text(encoding="utf-8")))
     except tomllib.TOMLDecodeError as error:
         raise StartupError(f"{path} is not TOML: {error}") from None
     except ValidationError as error:

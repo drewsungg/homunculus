@@ -18,7 +18,10 @@ import mujoco
 import numpy as np
 from PIL import Image
 
-PACKER_VERSION = "v1"
+from homunculus.cameras import camera_resolution_for_model, read_mujoco_intrinsics
+from homunculus.studio_host import STUDIO_CAMERA_SLOT_PREFIX
+
+PACKER_VERSION = "v2"
 TEXROLE_RGB = int(mujoco.mjtTextureRole.mjTEXROLE_RGB)
 TEX_2D = int(mujoco.mjtTexture.mjTEXTURE_2D)
 GEOM_MESH = int(mujoco.mjtGeom.mjGEOM_MESH)
@@ -246,14 +249,21 @@ def build_scene_pack(model: mujoco.MjModel, scene_sha256: str, cache_dir: Path) 
             "mesh_key": mesh_key,
         })
 
-    cameras_out = [
-        {
+    cameras_out = []
+    for cid in cam_ids:
+        cname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_CAMERA, cid) or f"cam_{cid}"
+        w, h = camera_resolution_for_model(model, cid)
+        focal_px, principal_px = read_mujoco_intrinsics(model, cid, w, h)
+        cameras_out.append({
             "id": cid,
-            "name": mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_CAMERA, cid) or f"cam_{cid}",
+            "name": cname,
+            "is_slot": cname.startswith(STUDIO_CAMERA_SLOT_PREFIX),
             "fovy": float(model.cam_fovy[cid]),
-        }
-        for cid in cam_ids
-    ]
+            "width": w,
+            "height": h,
+            "focal_px": [round(v, 3) for v in focal_px],
+            "principal_px": [round(v, 3) for v in principal_px],
+        })
 
     bin_tmp = bin_path.with_name(f".{bin_path.name}.tmp")
     bin_tmp.write_bytes(b"".join(chunks))

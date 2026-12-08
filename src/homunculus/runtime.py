@@ -25,7 +25,10 @@ from collections import OrderedDict, deque
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, NoReturn, Protocol, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol, Self
+
+if TYPE_CHECKING:
+    from .backends._camera import CameraSet
 
 from pydantic import ConfigDict, Field
 
@@ -71,6 +74,7 @@ from .models import (
     StreamUpdateResult,
     TargetAck,
     TickBatch,
+    ToolPoseLimits,
     Unavailable,
     ValidateRequest,
     Validation,
@@ -202,6 +206,7 @@ class Backend(ABC):
     """
 
     reports_goal_samples: ClassVar[bool] = False
+    rig_name: ClassVar[str | None] = None
 
     @abstractmethod
     def describe(self) -> BackendFacts:
@@ -337,10 +342,12 @@ class Runtime:
         boot_id: str,
         clock: Clock | None = None,
         limits: ServiceLimits | None = None,
+        cameras: CameraSet | None = None,
     ):
         self.robot_id = robot_id
         self.boot_id = boot_id
         self._backend = backend
+        self._cameras = cameras
         self._journal = journal
         self._clock = clock or SystemClock()
         self._limits = (limits or ServiceLimits()).model_copy(update={"journal_quota": journal.quota})
@@ -348,7 +355,7 @@ class Runtime:
         self._lock = threading.RLock()
         self._state_changed = threading.Condition(self._lock)
         self._admission = threading.Lock()
-        self._facts = backend.describe()
+        self._facts = self._describe_backend()
         unregistered = sorted({binding.profile for binding in self._facts.bindings} - PROFILES.keys())
         if unregistered:
             raise StartupError(
@@ -391,6 +398,19 @@ class Runtime:
         self._feedback_time = self._clock.now()
         self._feedback = Feedback(execution_time_s=0.0, samples={})
         self._feedback = self._read_backend()
+        if self._cameras:
+            attached_names = set(self._cameras.names)
+            known_frames = {
+                "world",
+                *(f for f in self._facts.frames if f not in attached_names),
+                *(
+                    name
+                    for tf in self._feedback.transforms
+                    if tf.child not in attached_names
+                    for name in (tf.parent, tf.child)
+                ),
+            }
+            self._cameras.validate_parent_frames(known_frames)
         # Activation and start conditions read these maps; a backend that leaves them out fails here, at start.
         for spec in self._facts.resources:
             sample = self._feedback.samples.get(spec.id)  # none yet only if the backend could not be read
@@ -477,14 +497,65 @@ class Runtime:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def _describe_backend(self) -> BackendFacts:
+        facts = self._backend.describe()
+        if not self._cameras:
+            return facts
+        attached_sensors = {s.id: s for s in self._cameras.sensor_infos()}
+        sensors = [attached_sensors.pop(s.id, s) for s in facts.sensors]
+        sensors.extend(attached_sensors.values())
+        cam_frames = self._cameras.camera_frames()
+        frames = list(dict.fromkeys([*facts.frames, *cam_frames]))
+        bindings = [
+            binding.model_copy(
+                update={
+                    "limits": binding.limits.model_copy(
+                        update={"frames": list(dict.fromkeys([*binding.limits.frames, *cam_frames]))}
+                    )
+                }
+            )
+            if isinstance(binding.limits, ToolPoseLimits) and cam_frames
+            else binding
+            for binding in facts.bindings
+        ]
+        revisions = dict(facts.revisions)
+        if self._cameras.cameras_sha is not None:
+            revisions["cameras_sha256"] = self._cameras.cameras_sha
+        return BackendFacts(
+            info=facts.info,
+            world_id=facts.world_id,
+            mode=facts.mode,
+            clock_mode=facts.clock_mode,
+            clocks=facts.clocks,
+            frames=frames,
+            sensors=sensors,
+            revisions=revisions,
+            resources=facts.resources,
+            bindings=bindings,
+            concurrent=facts.concurrent,
+            management=facts.management,
+            period_s=facts.period_s,
+            stop_requires_session=facts.stop_requires_session,
+        )
+
+    def _capture_camera(self, camera: str, transforms: Sequence[FrameTransform]) -> list[Frame]:
+        if self._cameras is not None and camera in self._cameras:
+            return self._cameras.capture(camera, transforms)
+        return self._backend.capture(camera)
+
     def _read_backend(self) -> Feedback:
         try:
-            return self._backend.advance()
+            fb = self._backend.advance()
         except Exception:
             # No feedback is not standstill: every sample becomes invalid and nothing is confirmed.
             log.exception("backend advance failed; treating all feedback as lost")
             lost = {rid: sample.model_copy(update={"valid": False}) for rid, sample in self._feedback.samples.items()}
             return Feedback(execution_time_s=self._feedback.execution_time_s, samples=lost)
+        if self._cameras:
+            cam_tfs = {tf.child: tf for tf in self._cameras.transforms()}
+            if cam_tfs:
+                fb.transforms = [cam_tfs.pop(tf.child, tf) for tf in fb.transforms] + list(cam_tfs.values())
+        return fb
 
     def _expire(self, now: float) -> None:
         """Run before every admission and dispatch, so nothing expired can be extended or applied."""
@@ -571,8 +642,9 @@ class Runtime:
                         f"no measurement newer than observation {after_sequence} yet",
                         after_sequence=after_sequence,
                     )
+            transforms = list(self._feedback.transforms)
         # Rendering can be slow, so it runs outside the lock: stopping never waits on a camera.
-        captured = [(camera, frame) for camera in cameras for frame in self._backend.capture(camera)]
+        captured = [(camera, frame) for camera in cameras for frame in self._capture_camera(camera, transforms)]
         with self._lock:
             images = [
                 ImageHandle(
@@ -607,7 +679,9 @@ class Runtime:
     def video_frame(self, camera: str) -> Frame:
         """A new frame for a camera's live video. Unlike an observation's images, it is not recorded."""
         self.video_fps(camera)  # asked for each frame: a management operation may have changed the cameras
-        color = [frame for frame in self._backend.capture(camera) if frame.image.kind == "rgb"]
+        with self._lock:
+            transforms = list(self._feedback.transforms)
+        color = [frame for frame in self._capture_camera(camera, transforms) if frame.image.kind == "rgb"]
         if len(color) != 1:
             raise RobotError(
                 "backend_error", f"camera {camera!r} returned {len(color)} rgb frames; a live video needs one"
@@ -1304,12 +1378,12 @@ class Runtime:
             if goal.contract.resources[0] != rid:
                 return None
             predicted = PROFILES[goal.contract.action.profile].expected_end(
-                goal.contract.action, goal.contract.limits, Reading(values, t)
+                goal.contract.action, goal.contract.limits, Reading(values, t, transforms=self._feedback.transforms)
             )
             if predicted is None:
                 return None
             values = predicted
-        return Reading(values, t)
+        return Reading(values, t, transforms=self._feedback.transforms)
 
     def _check_start(
         self,
@@ -1334,6 +1408,7 @@ class Runtime:
                 self._feedback.samples[contract.resources[0]].values,
                 self._feedback.execution_time_s,
                 reference=reference,
+                transforms=self._feedback.transforms,
             )
         profile = PROFILES[contract.action.profile]
         action = profile.activate(contract.action, contract.limits, reading) if reading is not None else contract.action
@@ -1546,6 +1621,7 @@ class Runtime:
             self._feedback.samples[contract.resources[0]].values,
             self._feedback.execution_time_s,
             reference=reference,
+            transforms=self._feedback.transforms,
         )
         return PROFILES[contract.action.profile].judge(contract.action, contract.limits, reading)
 
@@ -2395,7 +2471,7 @@ class Runtime:
         reset_resources: bool,
         rotate_context: bool = True,
     ) -> None:
-        self._facts = self._backend.describe()
+        self._facts = self._describe_backend()
         if reset_resources:
             self._stop_queue.clear()
             self._feedback = self._read_backend()
