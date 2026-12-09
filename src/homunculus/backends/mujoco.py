@@ -43,6 +43,7 @@ import secrets
 import struct
 import tempfile
 import threading
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -110,7 +111,7 @@ from ..runtime import (
     SystemClock,
 )
 from ..smooth import JointSmoothLimits
-from ..studio_host import STUDIO_CAMERA_SLOT_PREFIX, ManualClock, PreviewResult, TaskHooks
+from ..studio_host import STUDIO_CAMERA_SLOT_PREFIX, ManualClock, PreviewResult, SceneBody, TaskHooks
 
 PERIOD_S = 0.01
 # Physics never runs more than this far behind the host clock; beyond it, time is dropped and counted as lag.
@@ -387,6 +388,61 @@ def _compose_scene(
 
     robot_spec.attach(env_spec, prefix="env_", frame=robot_spec.worldbody.add_frame())
 
+
+@dataclass(frozen=True)
+class _Arrangeable:
+    """An object Studio may move: its compiled body, the `<body>` tag that places it, and its pose as loaded."""
+
+    bid: int
+    file: Path
+    xml_name: str
+    free: bool
+    geom_ids: list[int]
+    loaded_pos: np.ndarray
+    loaded_quat: np.ndarray
+
+
+def _arrangeable_bodies(
+    model: mujoco.MjModel, folder: Path, rig: rigs.Rig, scene: Path | None, robot_roots: set[int]
+) -> dict[str, _Arrangeable]:
+    """Find the top-level world bodies outside the robot, each with the MJCF file and `<body name>` placing it.
+
+    Only bodies written directly under `<worldbody>` count, so their `pos`/`quat` attributes are world poses and
+    Studio can write an arranged pose straight back.
+    """
+    main, prefix = (scene, "env_") if scene is not None else (folder / rig.model, "")
+    files = [main]
+    found: dict[str, _Arrangeable] = {}
+    seen: set[Path] = set()
+    while files:
+        path = files.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            root = ET.parse(path).getroot()
+        except FileNotFoundError:
+            continue  # an include served from Menagerie's cache, which Studio never edits
+        except ET.ParseError as error:
+            raise StartupError(f"cannot read {path} to find the objects Studio can arrange: {error}") from None
+        files.extend(main.parent / file for inc in root.iter("include") if (file := inc.get("file")))
+        for worldbody in root.iter("worldbody"):
+            for body in worldbody.findall("body"):
+                xml_name = body.get("name")
+                bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, prefix + xml_name) if xml_name else -1
+                if bid <= 0 or int(model.body_parentid[bid]) != 0 or bid in robot_roots:
+                    continue
+                jnt = int(model.body_jntadr[bid])
+                found[prefix + xml_name] = _Arrangeable(
+                    bid=bid,
+                    file=path,
+                    xml_name=xml_name,
+                    free=jnt >= 0 and int(model.jnt_type[jnt]) == mujoco.mjtJoint.mjJNT_FREE,
+                    geom_ids=[g for g in range(model.ngeom) if int(model.body_rootid[model.geom_bodyid[g]]) == bid],
+                    loaded_pos=model.body_pos[bid].copy(),
+                    loaded_quat=model.body_quat[bid].copy(),
+                )
+    return found
 
 def compile_rig(
     folder: Path,
@@ -702,6 +758,9 @@ class MujocoBackend(Backend):
                 settle_time_s=0.2,
                 max_settle_wait_s=2.0,
             )
+        robot_roots = {int(model.body_rootid[model.jnt_bodyid[model.joint(name).id]]) for name in all_joints}
+        self._arrangeable = _arrangeable_bodies(model, folder, rig, scene, robot_roots) if authoring else {}
+        self._arranged: set[str] = set()
         self._reset()
 
     def _active_frames(self) -> list[str]:
@@ -773,6 +832,10 @@ class MujocoBackend(Backend):
         )
 
     def _reset(self) -> None:
+        for item in self._arrangeable.values():  # fixed objects move in the model, which the keyframe leaves alone
+            self._model.body_pos[item.bid] = item.loaded_pos
+            self._model.body_quat[item.bid] = item.loaded_quat
+        self._arranged.clear()
         mujoco.mj_resetDataKeyframe(self._model, self._data, self._home)
         mujoco.mj_forward(self._model, self._data)
         for group in self._groups.values():
@@ -1079,6 +1142,51 @@ class MujocoBackend(Backend):
 
     def studio_scene_sha256(self) -> str:
         return self._scene_sha256
+
+    def studio_scene_bodies(self) -> list[SceneBody]:
+        with self._stepping:
+            poses = {
+                name: (self._data.xpos[item.bid].tolist(), self._data.xquat[item.bid].tolist())
+                for name, item in self._arrangeable.items()
+            }
+            moved = set(self._arranged)
+        return [
+            SceneBody(
+                body=name,
+                xml_name=item.xml_name,
+                file=item.file,
+                free=item.free,
+                moved=name in moved,
+                geom_ids=item.geom_ids,
+                position_m=poses[name][0],
+                orientation_xyzw=[*poses[name][1][1:], poses[name][1][0]],
+            )
+            for name, item in self._arrangeable.items()
+        ]
+
+    def studio_set_body_pose(self, body: str, position_m: Sequence[float], orientation_xyzw: Sequence[float]) -> None:
+        item = self._arrangeable.get(body)
+        if item is None:
+            raise RobotError("invalid_request", f"{body!r} is not an object Studio can arrange")
+        x, y, z, w = orientation_xyzw
+        wxyz = np.array([w, x, y, z], dtype=float)
+        norm = float(np.linalg.norm(wxyz))
+        if norm < 1e-9:
+            raise RobotError("invalid_request", "orientation_xyzw must not be zero")
+        wxyz /= norm
+        model, data = self._model, self._data
+        with self._stepping:
+            if item.free:
+                jnt = int(model.body_jntadr[item.bid])
+                adr, dof = int(model.jnt_qposadr[jnt]), int(model.jnt_dofadr[jnt])
+                data.qpos[adr : adr + 3] = position_m
+                data.qpos[adr + 3 : adr + 7] = wxyz
+                data.qvel[dof : dof + 6] = 0.0
+            else:
+                model.body_pos[item.bid] = position_m
+                model.body_quat[item.bid] = wxyz
+            mujoco.mj_forward(model, data)
+            self._arranged.add(body)
 
     def studio_copy_frame(self, dst: mujoco.MjData) -> None:
         with self._stepping:

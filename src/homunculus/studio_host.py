@@ -9,6 +9,7 @@ anchors, and precarious perturbations without touching motion control.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import Field
@@ -50,6 +51,7 @@ class StudioCapabilities(Model):
     has_anchors: bool = False
     has_perturbations: bool = False
     has_cameras: bool = False
+    has_arrange: bool = False
     clock_mode: Literal["stepped", "realtime"] = "realtime"
 
 
@@ -196,3 +198,29 @@ class TaskHooks:
     @property
     def has_perturbations(self) -> bool:
         return type(self).perturbations is not TaskHooks.perturbations
+
+
+class SceneBody(Model):
+    """An object Studio may arrange: where it is now and the `<body>` tag in the MJCF file that places it."""
+
+    body: str
+    xml_name: str
+    file: Path
+    free: bool
+    moved: bool
+    geom_ids: list[int]
+    position_m: list[float]
+    orientation_xyzw: list[float]
+
+
+@runtime_checkable
+class SceneArranger(Protocol):
+    """Optional: a StudioHost whose scene objects can be moved before recording and saved back to their MJCF."""
+
+    def studio_scene_bodies(self) -> list[SceneBody]:
+        """Return the objects that can be arranged, posed as they are in the live world."""
+        ...
+
+    def studio_set_body_pose(self, body: str, position_m: Sequence[float], orientation_xyzw: Sequence[float]) -> None:
+        """Move one object in the live world; a world reset puts every object back where its file has it."""
+        ...

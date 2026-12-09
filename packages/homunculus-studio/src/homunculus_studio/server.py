@@ -20,7 +20,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from homunculus.models import Action, RobotError
 
@@ -109,6 +109,24 @@ class VisibilityRequest(BaseModel):
 class CameraExportRequest(BaseModel):
     replace: bool = False
     path: str | None = None
+
+
+class BodyPoseRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    body: str
+    position_m: tuple[float, float, float]
+    orientation_xyzw: tuple[float, float, float, float]
+
+
+class _RevalidatingStaticFiles(StaticFiles):
+    """Serve the web UI with `Cache-Control: no-cache` so browsers revalidate (cheap 304s) instead of
+    pairing a fresh index.html with a stale studio.js after Studio is upgraded."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Any:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def create_app(session: StudioSession) -> FastAPI:
@@ -333,11 +351,31 @@ def create_app(session: StudioSession) -> FastAPI:
         reports = await asyncio.to_thread(session.check_visibility, req.point_world_m, use_preview=req.use_preview)
         return {"reports": reports}
 
+    @app.get("/api/arrange")
+    async def get_arrange() -> dict[str, Any]:
+        return await asyncio.to_thread(session.scene_bodies)
+
+    @app.post("/api/arrange/set")
+    async def post_arrange_set(req: BodyPoseRequest) -> dict[str, Any]:
+        async with exclusive():
+            return await asyncio.to_thread(session.set_body_pose, req.body, req.position_m, req.orientation_xyzw)
+
+    @app.post("/api/arrange/save")
+    async def post_arrange_save() -> dict[str, Any]:
+        async with exclusive():
+            return await asyncio.to_thread(session.save_arrangement)
+
+    @app.post("/api/arrange/discard")
+    async def post_arrange_discard() -> dict[str, bool]:
+        async with exclusive():
+            await asyncio.to_thread(session.reload)
+            return {"reloaded": True}
+
     @app.post("/api/cameras/export")
     async def post_camera_export(req: CameraExportRequest) -> dict[str, Any]:
         async with exclusive():
             out = Path(req.path) if req.path else None
             return await asyncio.to_thread(session.export_cameras, replace=req.replace, out_path=out)
 
-    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+    app.mount("/", _RevalidatingStaticFiles(directory=str(WEB_DIR), html=True), name="web")
     return app

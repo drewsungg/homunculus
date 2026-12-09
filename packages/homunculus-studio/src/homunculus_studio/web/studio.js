@@ -45,7 +45,9 @@ const state = {
   camFrustums: {},
   camAimLine: null,
   showFrustums: true,
-  agentPov: false,
+  goalsDone: new Set(),
+  // Arrange scene: objects moved before teaching, saved into the scene file
+  arrange: { bodies: [], selected: null, turn: false, drag: null, meshBody: new Map() },
 };
 
 function setStatus(msg) {
@@ -303,7 +305,12 @@ gizmo.addEventListener('objectChange', () => {
   } else if (state.gizmoMode === 'cam-pos' || state.gizmoMode === 'cam-aim') {
     syncCameraInputsFromGizmo();
     scheduleCameraCommit();
+  } else if (state.gizmoMode === 'arrange') {
+    onArrangeDrag();
   }
+});
+gizmo.addEventListener('dragging-changed', (ev) => {
+  if (state.gizmoMode === 'arrange') onArrangeDragChanged(ev.value);
 });
 
 function resizeRenderer() {
@@ -846,6 +853,7 @@ function refreshCameraSelectors(desc) {
       if (c.cam_id != null) viewSel.add(new Option(c.name, String(c.cam_id)));
     }
     if ([...viewSel.options].some((o) => o.value === prevView)) viewSel.value = prevView;
+    renderViewChips();
   }
 
   // Refresh pose-frame dropdown with updated camera frames
@@ -883,11 +891,29 @@ function getParentWorldTransform(camMeta) {
 }
 
 function setGizmoMode(mode) {
+  if (state.gizmoMode === 'arrange' && mode !== 'arrange') {
+    // Arranging narrows the shared gizmo; give the other modes all of its axes back.
+    state.arrange.drag = null;
+    gizmo.showX = true; gizmo.showY = true; gizmo.showZ = true;
+    gizmo.setMode('translate');
+    el('btn-gizmo-translate').classList.add('active');
+    el('btn-gizmo-rotate').classList.remove('active');
+  }
   state.gizmoMode = mode;
   el('btn-mode-robot').classList.toggle('active', mode === 'robot');
   el('btn-mode-cam-pos').classList.toggle('active', mode === 'cam-pos');
   el('btn-mode-cam-aim').classList.toggle('active', mode === 'cam-aim');
+  el('arrange-tools').hidden = mode !== 'arrange';
+  el('btn-arrange').setAttribute('aria-pressed', String(mode === 'arrange'));
+  el('btn-arrange').textContent = mode === 'arrange' ? 'Done' : 'Arrange';
   if (!state.bootstrap?.capabilities?.has_3d_scene) return;
+  if (mode === 'arrange') {
+    camPosMarker.visible = false;
+    camAimMarker.visible = false;
+    state.camAimLine.visible = false;
+    placeArrangeHandle();
+    return;
+  }
   if (mode === 'robot') {
     camPosMarker.visible = false;
     camAimMarker.visible = false;
@@ -958,7 +984,7 @@ function syncCameraEditorPanel() {
   for (const c of cams) {
     const btn = document.createElement('button');
     btn.className = 'btn sm' + (c.name === state.selectedCamera ? ' active' : '');
-    btn.textContent = c.role === 'spectator' ? `${c.name} (spec)` : c.name;
+    btn.textContent = c.role === 'spectator' ? `${c.name} (spectator)` : c.name;
     btn.addEventListener('click', () => {
       state.selectedCamera = c.name;
       syncCameraEditorPanel();
@@ -1103,20 +1129,20 @@ function renderVisibilityHud(reports) {
     return;
   }
   hud.hidden = false;
-  hud.innerHTML = '';
+  hud.innerHTML = '<span class="hint">Robot cameras on the target:</span>';
   for (const r of reports) {
     if (r.role === 'spectator') continue;
     const span = document.createElement('span');
     let cls = 'pill ok';
-    let text = `${r.camera}: VISIBLE`;
+    let text = `${r.camera} sees it`;
     if (r.visible) {
-      text = `${r.camera}: CLEAR (${Math.round(r.pixel_uv[0])},${Math.round(r.pixel_uv[1])}) ${Number(r.depth_m).toFixed(2)}m`;
+      text = `${r.camera} sees it, ${Number(r.depth_m).toFixed(2)} m away`;
     } else if (r.occluded) {
       cls = 'pill err';
-      text = `${r.camera}: ${r.reason}`;
+      text = `${r.camera}: ${r.reason}`.replace("occluded by", "view blocked by");
     } else {
       cls = 'pill warn';
-      text = `${r.camera}: ${r.reason}`;
+      text = `${r.camera}: ${r.reason}`.replace("out of FOV", "outside the picture");
     }
     span.className = cls;
     span.textContent = text;
@@ -1408,11 +1434,11 @@ function schedulePreview(kind) {
       if (res.preview.reachable) {
         badge.className = 'pill ok';
         badge.textContent = res.preview.position_error_m != null
-          ? `IK ${(res.preview.position_error_m * 1000).toFixed(1)}mm`
-          : 'FK ok';
+          ? `Reachable, ${(res.preview.position_error_m * 1000).toFixed(1)} mm off`
+          : 'Reachable';
       } else {
         badge.className = 'pill warn';
-        badge.textContent = res.preview.detail || 'unreachable';
+        badge.textContent = res.preview.detail ? `Out of reach: ${res.preview.detail}` : 'Out of reach';
       }
     } catch (err) {
       setStatus(`Preview: ${err.message}`);
@@ -1427,7 +1453,7 @@ async function executeAction(action, label = '') {
   if (state.busy) return;
   state.busy = true;
   el('btn-stop').disabled = false;
-  setStatus(`Executing ${action.profile}...`);
+  setStatus(`${PROFILE_WORDS[action.profile] || action.profile}: moving`);
   try {
     const res = await fetch('/api/execute', {
       method: 'POST',
@@ -1461,7 +1487,14 @@ async function executeAction(action, label = '') {
           renderDAG();
           renderTaskHud(ev.node);
           const gState = ev.goal ? ev.goal.state : 'done';
-          setStatus(`Committed ${ev.node.node_id}: ${gState}`);
+          const stepNo = traceBranch(ev.node.node_id).length - 1;
+          if (action.profile === 'tool.pose.linear/1') markGoal('move');
+          if (action.profile.startsWith('gripper.')) markGoal('grip');
+          if (gState === 'succeeded' || gState === 'done') {
+            setStatus(`Step ${stepNo} saved`);
+          } else {
+            setStatus(`Step ${stepNo} saved, but the move ${gState}: ${failureText(ev.node)}`);
+          }
         } else if (ev.type === 'error') {
           setStatus(`Error [${ev.code}]: ${ev.detail}`);
         }
@@ -1472,7 +1505,18 @@ async function executeAction(action, label = '') {
   } finally {
     state.busy = false;
     el('btn-stop').disabled = true;
+    refreshPictureIfShown();
   }
+}
+
+// Keep the picture on Teach in step with the scene after anything moves.
+function refreshPictureIfShown() {
+  if (state.obsMeta) captureSelectedCamera(false).catch(() => {});
+}
+
+function failureText(node) {
+  const res = node?.edge?.goal_result || {};
+  return res.detail || String(res.reason || node?.edge?.goal_state || 'unknown reason').replace(/_/g, ' ');
 }
 
 // ---------------------------------------------------------------------------
@@ -1500,10 +1544,46 @@ function renderTaskHud(node) {
   }, null, 2);
 }
 
+const PROFILE_WORDS = {
+  'tool.pose.linear/1': 'Move hand',
+  'joints.smooth/1': 'Move joints',
+  'joints.trajectory/1': 'Move joints',
+  'gripper.width/1': 'Set gripper',
+  'gripper.grasp/1': 'Grasp',
+  'hand.posture/1': 'Hand posture',
+  'base.planar_velocity/1': 'Drive base',
+};
+
+// Plain-language title and detail for a recorded step.
+function describeStep(n) {
+  if (!n.parent_id) return { title: 'Start', detail: 'Scene as loaded' };
+  const edge = n.edge || {};
+  if (edge.kind === 'goal') {
+    const words = PROFILE_WORDS[edge.profile] || edge.profile;
+    const act = edge.action || {};
+    let detail = words;
+    if (edge.profile === 'tool.pose.linear/1' && act.position_m) {
+      detail = `Hand to ${act.position_m.map((v) => Number(v).toFixed(2)).join(', ')}`;
+    } else if (edge.profile === 'gripper.width/1' && act.width_m != null) {
+      detail = `Gripper to ${(act.width_m * 1000).toFixed(0)} mm`;
+    } else if (edge.profile === 'hand.posture/1' && act.posture) {
+      detail = `Hand: ${act.posture}`;
+    }
+    const auto = /^[a-z_.]+\/\d+:|^gripper:|^hand:|^grasp$|^base_move$/.test(n.label);
+    return { title: auto ? detail : n.label.replace(/ \([a-z_]+\)$/, ''), detail: auto ? '' : detail };
+  }
+  if (edge.kind === 'observe') return { title: `Picture from ${n.label.replace(/^observe:/, '')}`, detail: '' };
+  if (String(edge.kind || '').startsWith('precarious:')) {
+    return { title: `Disturbed: ${edge.kind.slice('precarious:'.length).replace(/_/g, ' ')}`, detail: '' };
+  }
+  return { title: n.label, detail: '' };
+}
+
 function renderDAG() {
   const list = el('dag-list');
   list.innerHTML = '';
-  el('dag-count').textContent = `${state.nodes.length} node${state.nodes.length === 1 ? '' : 's'}`;
+  const steps = state.nodes.length - 1;
+  el('dag-count').textContent = `${steps} step${steps === 1 ? '' : 's'}`;
 
   const children = {};
   for (const n of state.nodes) {
@@ -1511,33 +1591,47 @@ function renderDAG() {
     (children[p] = children[p] || []).push(n);
   }
 
-  function walk(parentId, depth) {
-    for (const n of children[parentId] || []) {
-      const div = document.createElement('div');
-      div.className = 'dag-item' + (n.node_id === state.activeNodeId ? ' active' : '');
-      div.style.marginLeft = `${Math.min(depth, 8) * 12}px`;
-      const badgeCls = n.is_precarious_root ? 'warn' : n.is_playable ? 'ok' : 'err';
-      const cliText = n.edge && n.edge.cli_display ? n.edge.cli_display : (n.parent_id ? n.edge?.kind || '' : 'initial state');
-      div.innerHTML = `
-        <div class="dag-top">
-          <span><strong>${n.node_id}</strong> ${n.label}</span>
-          <span class="pill ${badgeCls}">t=${Number(n.sim_time_s || 0).toFixed(2)}s</span>
-        </div>
-        <div class="dag-cli">${cliText}</div>
+  function walk(parentId, depth, altLevel) {
+    (children[parentId] || []).forEach((n, idx) => {
+      const isAlt = idx > 0;
+      const level = altLevel + (isAlt ? 1 : 0);
+      const { title, detail } = describeStep(n);
+      const li = document.createElement('li');
+      li.className = 'step' + (n.node_id === state.activeNodeId ? ' active' : '') + (isAlt ? ' alt' : '');
+      li.style.marginLeft = `${Math.min(level, 6) * 14}px`;
+      li.tabIndex = 0;
+      li.title = n.edge?.cli_display || 'Initial state';
+      const goalState = n.edge?.goal_state;
+      const flags = [];
+      if (isAlt) flags.push('<span class="flag">alternate take</span>');
+      if (n.is_precarious_root) flags.push('<span class="flag">disturbed</span>');
+      if (n.parent_id && !n.is_playable) {
+        const word = goalState && goalState !== 'succeeded' ? goalState : 'not replayable';
+        flags.push(`<span class="bad" title="${failureText(n).replace(/"/g, '&quot;')}">${word}</span>`);
+      }
+      li.innerHTML = `
+        <span class="n">${depth === 0 ? '' : depth}</span>
+        <span class="what"></span>
+        <span class="meta"><span>t ${Number(n.sim_time_s || 0).toFixed(2)} s</span>${detail ? '<span class="detail"></span>' : ''}${flags.join('')}</span>
       `;
-      div.addEventListener('click', () => restoreNode(n.node_id));
-      list.appendChild(div);
-      walk(n.node_id, depth + 1);
-    }
+      li.querySelector('.what').textContent = title;
+      if (detail) li.querySelector('.detail').textContent = detail;
+      const open = () => restoreNode(n.node_id);
+      li.addEventListener('click', open);
+      li.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); } });
+      list.appendChild(li);
+      walk(n.node_id, depth + 1, level);
+    });
   }
-  walk('__root__', 0);
+  walk('__root__', 0, 0);
+  list.querySelector('.step.active')?.scrollIntoView({ block: 'nearest' });
 
   const chain = traceBranch(state.activeNodeId).slice(1);
   if (chain.length === 0) {
-    el('branch-cli-code').textContent = '# Execute steps to build an oracle...';
+    el('branch-cli-code').textContent = 'No steps yet. Make a move on Teach.';
   } else {
     el('branch-cli-code').textContent = chain
-      .map((n, i) => `# [${i + 1} | ${n.node_id}] ${n.label}\n${n.edge?.cli_display || '# (non-playable step)'}`)
+      .map((n, i) => `# ${i + 1}. ${describeStep(n).title}\n${n.edge?.cli_display || '# (not replayable)'}`)
       .join('\n\n');
   }
 }
@@ -1557,7 +1651,8 @@ async function restoreNode(nodeId) {
     syncFromObservation(res.observation, true);
     renderDAG();
     renderTaskHud(res.node);
-    setStatus(`Restored checkpoint ${nodeId}`);
+    setStatus(`Back at step ${traceBranch(nodeId).length - 1}`);
+    refreshPictureIfShown();
   } catch (err) {
     setStatus(`Restore failed: ${err.message}`);
   }
@@ -1590,27 +1685,47 @@ function renderPertParams() {
 // ---------------------------------------------------------------------------
 // Event Listeners & Boot
 // ---------------------------------------------------------------------------
-el('sel-view-cam').addEventListener('change', (ev) => {
-  if (ev.target.value === '__orbit__') {
+function applyViewChoice(value) {
+  const sel = el('sel-view-cam');
+  sel.value = value;
+  if (value === '__orbit__') {
     camera.up.set(0, 0, 1);
     camera.fov = 45;
     camera.updateProjectionMatrix();
   } else {
-    applyCameraPreset(parseInt(ev.target.value, 10));
+    applyCameraPreset(parseInt(value, 10));
+    const cam = (state.camerasData?.cameras || []).find((c) => String(c.cam_id) === value);
+    if (cam && cam.role === 'robot') markGoal('look');
   }
-});
+  renderViewChips();
+}
+
+function renderViewChips() {
+  const wrap = el('view-chips');
+  const sel = el('sel-view-cam');
+  wrap.innerHTML = '';
+  [...sel.options].forEach((opt, idx) => {
+    if (idx === 1) {
+      const sep = document.createElement('span');
+      sep.className = 'sep';
+      wrap.appendChild(sep);
+    }
+    const cam = (state.camerasData?.cameras || []).find((c) => String(c.cam_id) === opt.value);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = opt.value === '__orbit__' ? 'Free view' : opt.textContent;
+    btn.title = opt.value === '__orbit__'
+      ? 'Orbit freely with the mouse'
+      : `Look through ${opt.textContent}${cam?.role === 'spectator' ? ' (spectator, not seen by the robot)' : ' (a robot camera)'}`;
+    btn.setAttribute('aria-pressed', String(sel.value === opt.value));
+    btn.addEventListener('click', () => applyViewChoice(opt.value));
+    wrap.appendChild(btn);
+  });
+}
 
 el('chk-frustums').addEventListener('change', (ev) => {
   state.showFrustums = ev.target.checked;
   updateCameraFrustumTransforms();
-});
-el('btn-agent-pov').addEventListener('click', async () => {
-  state.agentPov = !state.agentPov;
-  document.querySelector('.center-pane').classList.toggle('agent-pov', state.agentPov);
-  el('btn-agent-pov').classList.toggle('active', state.agentPov);
-  if (state.agentPov && el('obs-img').hidden) {
-    try { await captureSelectedCamera(false); } catch { /* ignore */ }
-  }
 });
 
 el('btn-mode-robot').addEventListener('click', () => setGizmoMode('robot'));
@@ -1675,6 +1790,7 @@ el('btn-cam-add').addEventListener('click', async () => {
 el('btn-cam-remove').addEventListener('click', async () => {
   if (!state.selectedCamera || !state.bootstrap?.capabilities?.has_cameras || state.busy) return;
   const name = state.selectedCamera;
+  if (!window.confirm(`Delete camera "${name}"? It stays deleted until Studio restarts.`)) return;
   try {
     const res = await apiJson('/api/cameras/remove', { name });
     state.camerasData = res.cameras;
@@ -1813,16 +1929,24 @@ el('btn-stop').addEventListener('click', async () => {
   setStatus('Stop requested...');
 });
 
+async function startOver() {
+  const res = await apiJson('/api/session/reset', {});
+  if (state.gizmoMode === 'arrange') setGizmoMode('robot');
+  state.arrange.bodies = []; // the reset put every object back where its file has it
+  state.bootstrap = res;
+  state.nodes = res.nodes;
+  state.activeNodeId = res.active_node_id;
+  if (res.frame_b64) applyFrameBytes(res.frame_b64);
+  syncFromObservation(res.observation, true);
+  renderDAG();
+  return res;
+}
+
 el('btn-reset').addEventListener('click', async () => {
   if (state.busy) return;
+  if (state.nodes.length > 1 && !window.confirm('Start over? The scene resets and Program starts empty. The old steps stay saved on disk.')) return;
   try {
-    const res = await apiJson('/api/session/reset', {});
-    state.bootstrap = res;
-    state.nodes = res.nodes;
-    state.activeNodeId = res.active_node_id;
-    if (res.frame_b64) applyFrameBytes(res.frame_b64);
-    syncFromObservation(res.observation, true);
-    renderDAG();
+    const res = await startOver();
     setStatus(`New session ${res.session.session_id}`);
   } catch (err) {
     setStatus(`Reset failed: ${err.message}`);
@@ -1852,15 +1976,18 @@ el('obs-img').addEventListener('click', async (ev) => {
       plane_z: Number.isFinite(planeZ) ? planeZ : null,
     });
     if (!res.is_valid) {
-      el('click-readout').textContent = 'No surface intersection at clicked pixel';
+      el('click-readout').textContent = 'Nothing there to aim at. Click on an object or the table.';
+      el('click-readout').classList.remove('set');
       return;
     }
     state.lastClickWorld = res.world_xyz;
     clickReticle.position.set(res.world_xyz[0], res.world_xyz[1], res.world_xyz[2]);
     clickReticle.visible = true;
     el('btn-snap-click').disabled = !state.activePoseTarget;
-    const geomInfo = res.hit_geom ? ` (${res.hit_geom})` : '';
-    el('click-readout').textContent = `[${res.world_xyz.join(', ')}] via ${res.method}${geomInfo}`;
+    const where = res.hit_geom ? `on ${res.hit_geom}` : 'on the table plane';
+    el('click-readout').textContent = `Picked ${res.world_xyz.map((v) => Number(v).toFixed(3)).join(', ')} m ${where}. Next: Put target here.`;
+    el('click-readout').classList.add('set');
+    markGoal('pick');
     refreshVisibilityHud(res.world_xyz, false);
   } catch (err) {
     setStatus(`Unproject failed: ${err.message}`);
@@ -1897,11 +2024,15 @@ el('btn-fork').addEventListener('click', async () => {
 });
 
 async function runExport(target) {
+  if (state.arrange.bodies.some((b) => b.moved)
+    && !window.confirm('Some objects were moved but not saved to the scene file, so a replay will start from the old layout. Save anyway?')) return;
   try {
     const res = await apiJson('/api/export', { target, leaf_node_id: state.activeNodeId });
-    el('export-status').textContent = `Saved: ${(res.artifact_paths || []).join(' , ')}`;
+    el('export-status').textContent = `Saved to ${(res.artifact_paths || []).join(', ')}`;
+    el('export-status').classList.add('set');
     if (res.script_text) el('branch-cli-code').textContent = res.script_text;
-    setStatus(`Exported ${target} (${res.step_count ?? res.trajectory_steps ?? 0} steps)`);
+    setStatus(`Saved ${target === 'oracle' ? 'oracle.sh' : 'dataset'} (${res.step_count ?? res.trajectory_steps ?? 0} steps)`);
+    if (target === 'oracle') markGoal('export');
   } catch (err) {
     setStatus(`Export failed: ${err.message}`);
   }
@@ -1920,11 +2051,334 @@ el('btn-copy-branch-cli').addEventListener('click', () => {
 
 window.addEventListener('keydown', (ev) => {
   if (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT') return;
-  if (ev.key === 'w' || ev.key === 'W') el('btn-gizmo-translate').click();
+  if (state.gizmoMode === 'arrange' && (ev.key === 'w' || ev.key === 'W')) el('btn-arr-move').click();
+  else if (state.gizmoMode === 'arrange' && (ev.key === 'e' || ev.key === 'E')) el('btn-arr-turn').click();
+  else if (ev.key === 'w' || ev.key === 'W') el('btn-gizmo-translate').click();
   else if (ev.key === 'e' || ev.key === 'E') el('btn-gizmo-rotate').click();
   else if (ev.key === 'q' || ev.key === 'Q') gizmo.setSpace(gizmo.space === 'world' ? 'local' : 'world');
   else if (ev.key === 'Escape' && state.busy) el('btn-stop').click();
 });
+
+// ---------------------------------------------------------------------------
+// Pages, Guide checklist, and launch info
+// ---------------------------------------------------------------------------
+const PAGE_KEY = 'homunculus-studio.page';
+
+function showPage(name) {
+  if (state.gizmoMode === 'arrange' && name !== 'setup') {
+    setGizmoMode('robot');
+    if (state.arrange.bodies.some((b) => b.moved)) setStatus('Object moves are not saved yet. Save them on Set up so replays start from them.');
+  }
+  for (const tab of document.querySelectorAll('.tab')) {
+    tab.setAttribute('aria-selected', String(tab.dataset.page === name));
+  }
+  for (const page of document.querySelectorAll('.page')) {
+    page.hidden = page.dataset.page !== name;
+  }
+  el('panel').scrollTop = 0;
+  try { localStorage.setItem(PAGE_KEY, name); } catch { /* storage unavailable */ }
+}
+
+for (const tab of document.querySelectorAll('.tab')) {
+  tab.addEventListener('click', () => showPage(tab.dataset.page));
+}
+
+function markGoal(key) {
+  if (state.goalsDone.has(key)) return;
+  state.goalsDone.add(key);
+  document.querySelector(`#guide-checklist [data-goal="${key}"]`)?.classList.add('done');
+}
+
+for (const btn of document.querySelectorAll('[data-show]')) {
+  btn.addEventListener('click', () => {
+    showPage(btn.dataset.pageTo);
+    const target = el(btn.dataset.show);
+    if (!target) return;
+    target.closest('details')?.setAttribute('open', '');
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    target.classList.remove('flash');
+    void target.offsetWidth;
+    target.classList.add('flash');
+  });
+}
+
+for (const btn of document.querySelectorAll('[data-copy]')) {
+  btn.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(el(btn.dataset.copy).textContent);
+    setStatus('Copied command');
+  });
+}
+
+function fillLaunchInfo(launch, desc) {
+  const fact = (id, text, missing = false) => {
+    el(id).textContent = text;
+    el(id).classList.toggle('missing', missing);
+  };
+  fact('setup-robot', `${desc.robot_id} (${desc.backend.kind})`);
+  if (!launch || launch.kind === 'remote') {
+    fact('setup-scene', launch?.target ? `Running service at ${launch.target}` : 'Running service');
+    fact('setup-hooks', 'Set by the service', true);
+    return;
+  }
+  fact('setup-scene', launch.scene || 'The rig’s own scene', !launch.scene);
+  if (launch.hooks) {
+    fact('setup-hooks', launch.hooks);
+  } else {
+    const dd = el('setup-hooks');
+    dd.classList.add('missing');
+    dd.replaceChildren('None. Add ', Object.assign(document.createElement('code'), { textContent: '--hooks' }), ' to grade the task.');
+  }
+  const who = launch.rig || `--backend ${launch.backend}`;
+  const sceneCmd = `homunculus studio ${who} --scene path/to/scene.xml`;
+  el('setup-cmd').textContent = sceneCmd;
+  el('guide-cmd-scene').textContent = sceneCmd;
+}
+
+// ---------------------------------------------------------------------------
+// Arrange scene: move objects before teaching and save them into the scene file
+// ---------------------------------------------------------------------------
+const arrangeHandle = new THREE.Object3D();
+scene.add(arrangeHandle);
+const FLASH_KEY = 'homunculus-studio.flash';
+const _arrM = new THREE.Matrix4();
+const _arrScale = new THREE.Vector3();
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
+
+function yawOf(q) {
+  return Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
+}
+
+function arrangeBody() {
+  return state.arrange.bodies.find((b) => b.body === state.arrange.selected) || null;
+}
+
+function rebuildArrangeMeshMap() {
+  const map = new Map();
+  const byGid = new Map();
+  state.sceneMeta.geoms.forEach((g, i) => byGid.set(g.gid, state.geomMeshes[i]));
+  for (const b of state.arrange.bodies) {
+    for (const gid of b.geom_ids) {
+      const mesh = byGid.get(gid);
+      if (mesh) map.set(mesh, b.body);
+    }
+  }
+  state.arrange.meshBody = map;
+}
+
+function meshesOf(bodyName) {
+  return [...state.arrange.meshBody].filter(([, name]) => name === bodyName).map(([mesh]) => mesh);
+}
+
+function applyArrangeAxes() {
+  gizmo.setSpace('world');
+  if (state.arrange.turn) {
+    gizmo.setMode('rotate');
+    gizmo.showX = false; gizmo.showY = false; gizmo.showZ = true;
+  } else {
+    gizmo.setMode('translate');
+    gizmo.showX = true; gizmo.showY = true; gizmo.showZ = el('chk-arr-lift').checked;
+  }
+  el('btn-arr-move').classList.toggle('active', !state.arrange.turn);
+  el('btn-arr-turn').classList.toggle('active', state.arrange.turn);
+}
+
+function syncArrangeInputs() {
+  const p = arrangeHandle.position;
+  el('arr-x').value = p.x.toFixed(3);
+  el('arr-y').value = p.y.toFixed(3);
+  el('arr-z').value = p.z.toFixed(3);
+  el('arr-yaw').value = (yawOf(arrangeHandle.quaternion) * 180 / Math.PI).toFixed(0);
+}
+
+function placeArrangeHandle() {
+  const b = arrangeBody();
+  if (!b) { gizmo.detach(); return; }
+  arrangeHandle.position.set(...b.position_m);
+  arrangeHandle.quaternion.set(...b.orientation_xyzw);
+  arrangeHandle.updateMatrixWorld(true);
+  el('arrange-body').value = b.body;
+  gizmo.attach(arrangeHandle);
+  applyArrangeAxes();
+  syncArrangeInputs();
+}
+
+function renderArrangeState() {
+  const moved = state.arrange.bodies.filter((b) => b.moved);
+  el('arrange-moved').textContent = moved.length
+    ? `Moved ${moved.map((b) => b.xml_name).join(', ')}. Not saved yet.`
+    : 'Nothing moved yet.';
+  el('btn-arr-save').disabled = moved.length === 0;
+  el('btn-arr-discard').disabled = moved.length === 0;
+}
+
+function onArrangeDragChanged(dragging) {
+  if (dragging) {
+    const b = arrangeBody();
+    if (!b) return;
+    arrangeHandle.updateMatrix();
+    state.arrange.drag = {
+      inv: arrangeHandle.matrix.clone().invert(),
+      q0: arrangeHandle.quaternion.clone(),
+      yaw0: yawOf(arrangeHandle.quaternion),
+      meshes: meshesOf(b.body).map((m) => ({ m, start: new THREE.Matrix4().compose(m.position, m.quaternion, m.scale) })),
+    };
+  } else if (state.arrange.drag) {
+    state.arrange.drag = null;
+    commitArrangePose();
+  }
+}
+
+function onArrangeDrag() {
+  const drag = state.arrange.drag;
+  if (!drag) return;
+  if (state.arrange.turn) {
+    // Only turn about the vertical axis, whatever handle was grabbed, so objects stay upright.
+    const turn = new THREE.Quaternion().setFromAxisAngle(Z_AXIS, yawOf(arrangeHandle.quaternion) - drag.yaw0);
+    arrangeHandle.quaternion.copy(turn.multiply(drag.q0));
+  }
+  arrangeHandle.updateMatrix();
+  const delta = arrangeHandle.matrix.clone().multiply(drag.inv);
+  for (const { m, start } of drag.meshes) {
+    _arrM.multiplyMatrices(delta, start).decompose(m.position, m.quaternion, _arrScale);
+  }
+  syncArrangeInputs();
+}
+
+async function commitArrangePose() {
+  const b = arrangeBody();
+  if (!b) return;
+  const p = arrangeHandle.position;
+  const q = arrangeHandle.quaternion;
+  try {
+    const res = await apiJson('/api/arrange/set', {
+      body: b.body, position_m: [p.x, p.y, p.z], orientation_xyzw: [q.x, q.y, q.z, q.w],
+    });
+    state.arrange.bodies = res.bodies;
+    if (res.frame_b64) applyFrameBytes(res.frame_b64);
+    renderArrangeState();
+    setStatus(`Moved ${b.xml_name}. Save to keep it.`);
+  } catch (err) {
+    setStatus(`Move failed: ${err.message}`);
+    placeArrangeHandle();
+  }
+}
+
+async function enterArrange() {
+  if (state.busy) return;
+  const steps = state.nodes.length - 1;
+  if (steps > 0) {
+    if (!window.confirm(`Arranging changes where the task starts, so the ${steps} recorded steps no longer fit. Start over and arrange? The old steps stay saved on disk.`)) return;
+    try {
+      await startOver();
+    } catch (err) {
+      setStatus(`Start over failed: ${err.message}`);
+      return;
+    }
+  }
+  try {
+    state.arrange.bodies = (await apiJson('/api/arrange')).bodies;
+  } catch (err) {
+    setStatus(`Cannot list objects: ${err.message}`);
+    return;
+  }
+  if (!state.arrange.bodies.length) {
+    setStatus('This scene has no objects that can be moved.');
+    return;
+  }
+  rebuildArrangeMeshMap();
+  const sel = el('arrange-body');
+  sel.innerHTML = '';
+  for (const b of state.arrange.bodies) {
+    const opt = document.createElement('option');
+    opt.value = b.body;
+    opt.textContent = b.free ? b.xml_name : `${b.xml_name} (fixed)`;
+    sel.appendChild(opt);
+  }
+  if (!arrangeBody()) state.arrange.selected = (state.arrange.bodies.find((b) => b.free) || state.arrange.bodies[0]).body;
+  setGizmoMode('arrange');
+  renderArrangeState();
+  setStatus('Arranging. Drag the arrows to move the object.');
+}
+
+el('btn-arrange').addEventListener('click', () => (state.gizmoMode === 'arrange' ? setGizmoMode('robot') : enterArrange()));
+el('arrange-body').addEventListener('change', (ev) => {
+  state.arrange.selected = ev.target.value;
+  placeArrangeHandle();
+});
+el('btn-arr-move').addEventListener('click', () => { state.arrange.turn = false; applyArrangeAxes(); });
+el('btn-arr-turn').addEventListener('click', () => { state.arrange.turn = true; applyArrangeAxes(); });
+el('chk-arr-lift').addEventListener('change', applyArrangeAxes);
+for (const id of ['arr-x', 'arr-y', 'arr-z', 'arr-yaw']) {
+  el(id).addEventListener('change', () => {
+    if (state.gizmoMode !== 'arrange') return;
+    const v = (k) => parseFloat(el(k).value);
+    if (![v('arr-x'), v('arr-y'), v('arr-z'), v('arr-yaw')].every(Number.isFinite)) return;
+    const yaw0 = yawOf(arrangeHandle.quaternion);
+    const turn = new THREE.Quaternion().setFromAxisAngle(Z_AXIS, v('arr-yaw') * Math.PI / 180 - yaw0);
+    arrangeHandle.quaternion.premultiply(turn);
+    arrangeHandle.position.set(v('arr-x'), v('arr-y'), v('arr-z'));
+    commitArrangePose();
+  });
+}
+
+el('btn-arr-save').addEventListener('click', async () => {
+  const moved = state.arrange.bodies.filter((b) => b.moved);
+  const files = [...new Set(moved.map((b) => b.file))];
+  if (!window.confirm(`Write the new positions of ${moved.map((b) => b.xml_name).join(', ')} into ${files.join(', ')}? Studio reloads the scene and starts a new recording. A backup of the file is kept.`)) return;
+  setStatus('Saving and reloading the scene...');
+  try {
+    const res = await apiJson('/api/arrange/save', {});
+    try {
+      sessionStorage.setItem(FLASH_KEY, `Saved ${res.bodies.join(', ')} into ${res.files.join(', ')}. Backup in ${res.backup_dir}`);
+    } catch { /* storage unavailable */ }
+    location.reload();
+  } catch (err) {
+    setStatus(`Save failed: ${err.message}`);
+  }
+});
+
+el('btn-arr-discard').addEventListener('click', async () => {
+  if (!window.confirm('Put every object back where the scene file has it?')) return;
+  setStatus('Reloading the scene...');
+  try {
+    await apiJson('/api/arrange/discard', {});
+    try { sessionStorage.setItem(FLASH_KEY, 'Object moves discarded.'); } catch { /* storage unavailable */ }
+    location.reload();
+  } catch (err) {
+    setStatus(`Discard failed: ${err.message}`);
+  }
+});
+
+// Click an object in the 3D view to pick it while arranging.
+const _arrRay = new THREE.Raycaster();
+let _arrDown = null;
+renderer.domElement.addEventListener('pointerdown', (ev) => { _arrDown = [ev.clientX, ev.clientY]; });
+renderer.domElement.addEventListener('pointerup', (ev) => {
+  if (state.gizmoMode !== 'arrange' || !_arrDown || gizmo.dragging || gizmo.axis) return;
+  if (Math.hypot(ev.clientX - _arrDown[0], ev.clientY - _arrDown[1]) > 4) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1, -((ev.clientY - rect.top) / rect.height) * 2 + 1);
+  _arrRay.setFromCamera(ndc, camera);
+  const hits = _arrRay.intersectObjects(state.geomMeshes.filter((m) => m.visible), false);
+  for (const hit of hits) {
+    const name = state.arrange.meshBody.get(hit.object);
+    if (name) {
+      state.arrange.selected = name;
+      placeArrangeHandle();
+      return;
+    }
+  }
+});
+
+function setupArrange(caps) {
+  if (!caps.has_3d_scene || !caps.has_arrange) {
+    el('arrange-hint').textContent = caps.has_3d_scene
+      ? 'This environment places its objects in its own code, for example from a random seed, so they cannot be moved here. Change the placement in the environment\'s code or config.'
+      : 'Arranging needs the 3D view, which this target does not provide.';
+    return;
+  }
+  el('btn-arrange').hidden = false;
+}
 
 function autoFrameOrbitCamera() {
   const markers = Object.values(state.actualMarkers);
@@ -1950,6 +2404,9 @@ function autoFrameOrbitCamera() {
 }
 
 async function boot() {
+  let startPage = 'guide';
+  try { startPage = localStorage.getItem(PAGE_KEY) || 'guide'; } catch { /* storage unavailable */ }
+  showPage(document.querySelector(`.tab[data-page="${startPage}"]`) ? startPage : 'guide');
   try {
     const bootData = await apiJson('/api/bootstrap');
     state.bootstrap = bootData;
@@ -1964,6 +2421,9 @@ async function boot() {
       await load3DScene();
     }
     setupDynamicControls(bootData.description, bootData.capabilities);
+    fillLaunchInfo(bootData.launch, bootData.description);
+    renderViewChips();
+    setupArrange(bootData.capabilities);
     syncCameraEditorPanel();
     rebuildCameraFrustums();
     if (bootData.frame_b64) applyFrameBytes(bootData.frame_b64);
@@ -1972,7 +2432,9 @@ async function boot() {
     renderDAG();
     if (state.nodes[0]) renderTaskHud(state.nodes[0]);
     refreshVisibilityHud();
-    setStatus(`Connected: ${bootData.session.session_id}`);
+    let flash = null;
+    try { flash = sessionStorage.getItem(FLASH_KEY); sessionStorage.removeItem(FLASH_KEY); } catch { /* storage unavailable */ }
+    setStatus(flash || `Ready. Session ${bootData.session.session_id}`);
   } catch (err) {
     setStatus(`Boot error: ${err.message}`);
   }
