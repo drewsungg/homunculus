@@ -22,6 +22,7 @@ import secrets
 import sys
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -56,11 +57,13 @@ from homunculus.server import Service, load_backends, open_attached_cameras
 from homunculus.studio_host import (
     ManualClock,
     PreviewResult,
+    SceneArranger,
     StudioCapabilities,
     StudioHost,
     TaskHooks,
 )
 
+from .arrange import set_body_poses
 from .cli_export import (
     action_to_cli,
     export_dataset,
@@ -240,6 +243,9 @@ class _Driver(Protocol):
     def export_cameras(self, *, replace: bool = False, out_path: Path) -> dict[str, Any]: ...
 
     def capture_preview_frame(self, camera: str) -> tuple[CameraImage, bytes] | None: ...
+
+    @property
+    def arranger(self) -> SceneArranger | None: ...
 
 
 def _observation_time_s(obs: Observation) -> float:
@@ -620,6 +626,10 @@ class _LocalDriver:
         frame = self._runtime.video_frame(camera)
         return frame.image, frame.data
 
+    @property
+    def arranger(self) -> SceneArranger | None:
+        return self._backend if isinstance(self._backend, SceneArranger) else None
+
 
 @contextmanager
 def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) -> Iterator[_LocalDriver]:
@@ -725,6 +735,7 @@ def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) ->
             has_anchors=bool(hooks and hooks.has_anchors),
             has_perturbations=bool(hooks and hooks.has_perturbations and "studio.apply_perturbation" in ops),
             has_cameras={"studio.set_camera", "studio.remove_camera"} <= ops,
+            has_arrange=isinstance(backend, SceneArranger),
             clock_mode=clock_mode,
         )
         yield _LocalDriver(
@@ -844,6 +855,10 @@ class _RemoteDriver:
     def capture_preview_frame(self, camera: str) -> tuple[CameraImage, bytes] | None:
         return None
 
+    @property
+    def arranger(self) -> SceneArranger | None:
+        return None
+
 
 def _safe_close_remote_session(client: RobotClient) -> None:
     try:
@@ -917,6 +932,14 @@ class StudioSession:
         return self._driver_ref
 
     def __enter__(self) -> Self:
+        self._stack = self._open(self._initial_session_id)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stack.close()
+
+    def _open(self, session_id: str | None) -> ExitStack:
+        """Start the driver and a session on it. The returned stack closes the driver and forgets it."""
         with ExitStack() as resources:
             driver_cm = (
                 _open_local_driver(self._launch, self.root / "runtime", self.cache_dir)
@@ -924,13 +947,14 @@ class StudioSession:
                 else _open_remote_driver(self._launch)
             )
             self._driver_ref = resources.enter_context(driver_cm)
-            self._init_session(self._initial_session_id)
-            self._stack = resources.pop_all()
-        return self
+            resources.callback(setattr, self, "_driver_ref", None)
+            self._init_session(session_id)
+            return resources.pop_all()
 
-    def __exit__(self, *exc: object) -> None:
-        self._driver_ref = None
+    def reload(self) -> None:
+        """Rebuild the world from its files under a new session; earlier sessions stay on disk."""
         self._stack.close()
+        self._stack = self._open(None)
 
     @property
     def capabilities(self) -> StudioCapabilities:
@@ -941,8 +965,14 @@ class StudioSession:
         return self._driver.scene_pack
 
     def _init_session(self, session_id: str | None) -> dict[str, Any]:
-        ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
-        sid = session_id or f"{self._driver.robot_id}_{ts}"
+        sid = session_id
+        if sid is None:  # a timestamp to the second; two sessions in one second must not share a folder
+            base = f"{self._driver.robot_id}_{datetime.datetime.now(datetime.UTC).strftime('%Y%m%d_%H%M%S')}"
+            sid = base
+            for n in itertools.count(2):
+                if not (self.sessions_dir / sid).exists():
+                    break
+                sid = f"{base}_{n}"
         self.session_dir = self.sessions_dir / sid
         (self.session_dir / "nodes").mkdir(parents=True, exist_ok=True)
         self.nodes = {}
@@ -1030,6 +1060,21 @@ class StudioSession:
             "nodes": list(self.nodes.values()),
             "perturbations": [p.model_dump() for p in hooks.perturbations()] if hooks else [],
             "frame_b64": base64.b64encode(frame).decode("ascii") if frame is not None else None,
+            "launch": self._launch_summary(),
+        }
+
+    def _launch_summary(self) -> dict[str, Any]:
+        """What Studio was started with, so the UI can say what is loaded and how to change it."""
+        launch = self._launch
+        if isinstance(launch, RemoteAttach):
+            return {"kind": "remote", "target": launch.url or launch.target}
+        return {
+            "kind": "local",
+            "rig": None if launch.backend else (launch.rig or "panda"),
+            "scene": str(launch.scene) if launch.scene else None,
+            "hooks": launch.hooks_spec,
+            "cameras": str(launch.cameras) if launch.cameras else None,
+            "backend": launch.backend,
         }
 
     def reset_session(self, session_id: str | None = None) -> dict[str, Any]:
@@ -1101,6 +1146,65 @@ class StudioSession:
 
     def cameras_state(self) -> dict[str, Any]:
         return self._driver.cameras_state()
+
+    def _require_arranger(self) -> SceneArranger:
+        arranger = self._driver.arranger
+        if arranger is None:
+            raise RobotError(
+                "unsupported_operation",
+                "this environment places its objects in its own code, so Studio cannot arrange them",
+            )
+        return arranger
+
+    def scene_bodies(self) -> dict[str, Any]:
+        return {"bodies": [b.model_dump(mode="json") for b in self._require_arranger().studio_scene_bodies()]}
+
+    def set_body_pose(
+        self, body: str, position_m: Sequence[float], orientation_xyzw: Sequence[float]
+    ) -> dict[str, Any]:
+        arranger = self._require_arranger()
+        if len(self.nodes) != 1:
+            raise RobotError("invalid_request", "objects can only be arranged before any steps are recorded")
+        arranger.studio_set_body_pose(body, position_m, orientation_xyzw)
+        # The start checkpoint now holds the arranged layout, so going back to Start keeps it.
+        self._save_checkpoint(parent_id=None, edge=None, label="root", is_playable=True, node_id="n_0000")
+        frame = self._driver.pack_live_frame()
+        return {
+            "bodies": [b.model_dump(mode="json") for b in arranger.studio_scene_bodies()],
+            "frame_b64": base64.b64encode(frame).decode("ascii") if frame is not None else None,
+        }
+
+    def save_arrangement(self) -> dict[str, Any]:
+        """Write moved objects into the MJCF files that place them, back the files up, and reload the world.
+
+        If writing or reloading fails, every file goes back to what it was and the old world is reloaded.
+        """
+        moved = [b for b in self._require_arranger().studio_scene_bodies() if b.moved]
+        if not moved:
+            raise RobotError("invalid_request", "nothing has been moved yet")
+        poses: defaultdict[Path, dict[str, tuple[list[float], list[float]]]] = defaultdict(dict)
+        for b in moved:
+            poses[b.file.resolve()][b.xml_name] = (b.position_m, b.orientation_xyzw)
+        originals = {path: path.read_text(encoding="utf-8") for path in poses}
+        rewritten = {path: set_body_poses(originals[path], body_poses) for path, body_poses in poses.items()}
+        ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+        backup_dir = self.root / "arrange-backups" / ts
+        for path, text in originals.items():
+            write_atomic_text(backup_dir / path.relative_to(path.anchor), text)
+        try:
+            for path, text in rewritten.items():
+                write_atomic_text(path, text)
+            self.reload()
+        except Exception:
+            for path, text in originals.items():
+                write_atomic_text(path, text)
+            self.reload()
+            raise
+        return {
+            "files": [str(path) for path in rewritten],
+            "bodies": [b.body for b in moved],
+            "backup_dir": str(backup_dir),
+        }
 
     def set_camera(self, name: str, spec: dict[str, Any]) -> dict[str, Any]:
         if not self.capabilities.has_cameras:

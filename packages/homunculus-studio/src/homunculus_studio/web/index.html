@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>homunculus Studio</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=4" />
   <script type="importmap">
   {
     "imports": {
@@ -15,298 +15,441 @@
   </script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="dot"></span>
-      <strong>homunculus Studio</strong>
-      <span id="robot-badge" class="pill">connecting...</span>
-      <span id="clock-badge" class="pill muted">-</span>
+  <header class="bar">
+    <div class="ident">
+      <span class="wordmark">homunculus Studio</span>
+      <span id="robot-badge" class="tag">connecting</span>
+      <span id="clock-badge" class="tag quiet" title="How the physics clock advances">-</span>
     </div>
-    <div class="top-controls">
-      <label class="inline-field">Camera
-        <select id="sel-view-cam">
-          <option value="__orbit__">Orbit (Free)</option>
-        </select>
-      </label>
-      <label class="inline-chk"><input id="chk-frustums" type="checkbox" checked /> Frustums</label>
-      <label class="inline-chk"><input id="chk-colliders" type="checkbox" /> Colliders</label>
-      <label class="inline-chk"><input id="chk-wireframe" type="checkbox" /> Wireframe</label>
-      <label class="inline-chk"><input id="chk-axes" type="checkbox" checked /> Axes</label>
-      <button id="btn-agent-pov" class="btn sm" title="Hide 3D orbit view and inspect strictly from robot cameras">Agent POV</button>
-      <button id="btn-reset" class="btn">Reset World</button>
-      <button id="btn-stop" class="btn danger" disabled>Stop</button>
-    </div>
+    <nav class="tabs" role="tablist" aria-label="Studio pages">
+      <button class="tab" role="tab" data-page="guide" aria-selected="false">Guide</button>
+      <button class="tab" role="tab" data-page="setup" aria-selected="false"><span class="num">1</span>Set up</button>
+      <button class="tab" role="tab" data-page="teach" aria-selected="false"><span class="num">2</span>Teach</button>
+      <button class="tab" role="tab" data-page="export" aria-selected="false"><span class="num">3</span>Export</button>
+    </nav>
+    <button id="btn-stop" class="estop" disabled title="Stop the move in progress (Esc)">Stop</button>
   </header>
 
-  <main class="layout">
-    <!-- Left Pane: Dynamic Controls Built From RobotDescription -->
-    <aside class="pane left-pane">
-      <section class="card" id="sec-pose" hidden>
-        <div class="card-head">
-          <h2>Point-Space (tool.pose.linear/1)</h2>
-          <span id="ik-badge" class="pill muted">idle</span>
+  <main class="deck">
+    <aside class="panel" id="panel">
+
+      <!-- ============================== Guide ============================== -->
+      <section class="page" data-page="guide" role="tabpanel">
+        <h1>Record a demonstration</h1>
+        <p class="lede">Studio runs your robot in simulation so you can solve a task by hand. Every move you make is saved as a step in <em>Program</em>, on the right. When the task is solved, you save those steps as <code>oracle.sh</code>, a script that replays your solution through the homunculus CLI.</p>
+
+        <div class="block">
+          <h2>Try it now</h2>
+          <p class="hint">Each item ticks itself off when you do it.</p>
+          <ol class="checklist" id="guide-checklist">
+            <li data-goal="look">
+              <div><strong>Look through a robot camera</strong>
+                <p>Pick <em>workspace</em> or <em>wrist</em> in the view buttons above the 3D view. That is what the robot sees.</p></div>
+              <button class="btn sm" data-show="view-chips" data-page-to="teach">Show me</button>
+            </li>
+            <li data-goal="pick">
+              <div><strong>Pick a target from a picture</strong>
+                <p>On Teach, choose <em>Take picture</em>, then click the mug in the picture.</p></div>
+              <button class="btn sm" data-show="btn-observe" data-page-to="teach">Show me</button>
+            </li>
+            <li data-goal="move">
+              <div><strong>Move the hand there</strong>
+                <p><em>Put target here</em> places the ghost hand above your click. <em>Move hand</em> runs it. You can also drag the arrows in the 3D view.</p></div>
+              <button class="btn sm" data-show="btn-exec-pose" data-page-to="teach">Show me</button>
+            </li>
+            <li data-goal="grip">
+              <div><strong>Use the gripper</strong>
+                <p>Choose <em>Close</em>, then <em>Set gripper</em>.</p></div>
+              <button class="btn sm" data-show="btn-exec-gripper" data-page-to="teach">Show me</button>
+            </li>
+            <li data-goal="export">
+              <div><strong>Save the program</strong>
+                <p>On Export, choose <em>Save oracle.sh</em>.</p></div>
+              <button class="btn sm" data-show="btn-export-oracle" data-page-to="export">Show me</button>
+            </li>
+          </ol>
         </div>
-        <div id="pose-target-tabs" class="tab-row"></div>
-        <div class="row-2">
-          <label class="field">Mode
-            <select id="pose-mode">
-              <option value="abs">Absolute Pose</option>
-              <option value="delta">Relative (--delta)</option>
-            </select>
-          </label>
-          <label class="field">Frame
-            <select id="pose-frame"></select>
-          </label>
+
+        <div class="block">
+          <h2>Use your own scene</h2>
+          <p>Scenes can't be opened from this page. Start Studio with your MuJoCo scene file instead. Put a site named <code>robot_mount</code> in the scene where the robot should stand.</p>
+          <div class="cmd"><pre id="guide-cmd-scene">homunculus studio panda --scene path/to/scene.xml</pre><button class="btn sm" data-copy="guide-cmd-scene">Copy</button></div>
+          <p>To have Studio check whether the task is solved, add a task hooks file as well:</p>
+          <div class="cmd"><pre id="guide-cmd-hooks">--hooks path/to/hooks.py:MyTask</pre><button class="btn sm" data-copy="guide-cmd-hooks">Copy</button></div>
         </div>
-        <div class="grid-3">
-          <label class="field">X (m)<input id="pos-x" type="number" step="0.005" /></label>
-          <label class="field">Y (m)<input id="pos-y" type="number" step="0.005" /></label>
-          <label class="field">Z (m)<input id="pos-z" type="number" step="0.005" /></label>
+
+        <div class="block">
+          <h2>Words used here</h2>
+          <dl class="glossary">
+            <dt>Step</dt>
+            <dd>One move, saved together with the full physics state. Click a step in Program to go back to it exactly.</dd>
+            <dt>Alternate take</dt>
+            <dd>A move made from an earlier step. The old steps stay, and Program shows the new ones indented beneath.</dd>
+            <dt>Target</dt>
+            <dd>The ghost hand with arrows in the 3D view. Dragging it previews the pose; the robot moves only when you choose <em>Move hand</em>.</dd>
+            <dt>Robot camera</dt>
+            <dd>A camera the robot (and a policy) sees through. Spectator cameras are for you only.</dd>
+            <dt>Oracle</dt>
+            <dd>The CLI script of the steps from Start to the step selected in Program.</dd>
+          </dl>
         </div>
-        <div class="grid-4">
-          <label class="field">qx<input id="quat-x" type="number" step="0.01" /></label>
-          <label class="field">qy<input id="quat-y" type="number" step="0.01" /></label>
-          <label class="field">qz<input id="quat-z" type="number" step="0.01" /></label>
-          <label class="field">qw<input id="quat-w" type="number" step="0.01" /></label>
+      </section>
+
+      <!-- ============================== Set up ============================== -->
+      <section class="page" data-page="setup" role="tabpanel" hidden>
+        <h1>Set up</h1>
+        <p class="lede">Check what's loaded and where the cameras are before you teach.</p>
+
+        <div class="block">
+          <h2>Loaded now</h2>
+          <dl class="facts">
+            <dt>Robot</dt><dd id="setup-robot">-</dd>
+            <dt>Scene</dt><dd id="setup-scene">-</dd>
+            <dt>Task check</dt><dd id="setup-hooks">-</dd>
+          </dl>
+          <p>To load a different scene, stop Studio and start it again with your scene file:</p>
+          <div class="cmd"><pre id="setup-cmd">homunculus studio panda --scene path/to/scene.xml</pre><button class="btn sm" data-copy="setup-cmd">Copy</button></div>
         </div>
-        <div class="row-2">
-          <label class="field">Speed (m/s)
-            <input id="pose-speed" type="number" step="0.01" value="0.12" />
-          </label>
-          <label class="field">Gizmo
+
+        <div class="block" id="sec-arrange">
+          <div class="block-head">
+            <h2>Arrange objects</h2>
+            <button id="btn-arrange" class="btn sm" aria-pressed="false" hidden>Arrange</button>
+          </div>
+          <p class="hint" id="arrange-hint">Move objects to where the task should start. Saving writes the new spots into the scene file, so every replay starts from them.</p>
+          <div id="arrange-tools" class="stack" hidden>
+            <label class="field">Object
+              <select id="arrange-body"></select>
+            </label>
+            <p class="hint">Or click an object in the 3D view. Drag the arrows to slide it across the table.</p>
             <div class="btn-group">
-              <button id="btn-gizmo-translate" class="btn sm active" title="Shortcut: W">Move (W)</button>
-              <button id="btn-gizmo-rotate" class="btn sm" title="Shortcut: E">Rot (E)</button>
-              <button id="btn-gizmo-snap-cur" class="btn sm" title="Snap gizmo to measured tool pose">Sync</button>
+              <button id="btn-arr-move" class="btn sm active" title="Slide across the table (W)">Slide</button>
+              <button id="btn-arr-turn" class="btn sm" title="Turn around the vertical axis (E)">Turn</button>
+              <label class="check" style="margin-left: 8px"><input id="chk-arr-lift" type="checkbox" /> Allow lifting</label>
             </div>
-          </label>
-        </div>
-        <div class="row-inline">
-          <input id="pose-label" type="text" placeholder="Step label (optional)" />
-          <button id="btn-exec-pose" class="btn primary">Execute Pose</button>
-        </div>
-      </section>
-
-      <section class="card" id="sec-joints" hidden>
-        <div class="card-head">
-          <h2>Joint-Space</h2>
-          <select id="joint-profile-mode" class="sm-select"></select>
-        </div>
-        <div class="row-2">
-          <label class="field" id="wrap-speed-scale">Speed Scale
-            <input id="joint-speed-scale" type="number" min="0.05" max="1" step="0.05" value="1.0" />
-          </label>
-          <label class="field" id="wrap-duration" hidden>Duration (s)
-            <input id="joint-duration" type="number" min="0.1" max="30" step="0.1" value="1.5" />
-          </label>
-        </div>
-        <div id="joint-sliders" class="slider-list"></div>
-        <div class="row-inline">
-          <input id="joint-label" type="text" placeholder="Step label (optional)" />
-          <button id="btn-exec-joints" class="btn primary">Execute Joints</button>
-        </div>
-      </section>
-
-      <section class="card" id="sec-gripper" hidden>
-        <div class="card-head">
-          <h2>Gripper</h2>
-          <span id="gripper-val" class="pill muted">-</span>
-        </div>
-        <input id="gripper-slider" type="range" min="0" max="0.08" step="0.001" value="0.04" />
-        <div class="btn-row">
-          <button id="btn-grip-open" class="btn sm">Open</button>
-          <button id="btn-grip-half" class="btn sm">Half</button>
-          <button id="btn-grip-close" class="btn sm">Close</button>
-          <button id="btn-exec-gripper" class="btn primary sm">Set Width</button>
-          <button id="btn-exec-grasp" class="btn sm" hidden>Grasp</button>
-        </div>
-      </section>
-
-      <section class="card" id="sec-hand" hidden>
-        <div class="card-head"><h2>Hand Postures</h2></div>
-        <div id="hand-posture-btns" class="btn-row"></div>
-      </section>
-
-      <section class="card" id="sec-base" hidden>
-        <div class="card-head"><h2>Mobile Base (base.planar_velocity/1)</h2></div>
-        <div class="grid-4">
-          <label class="field">Fwd<input id="base-fwd" type="number" step="0.05" value="0.15" /></label>
-          <label class="field">Left<input id="base-left" type="number" step="0.05" value="0" /></label>
-          <label class="field">Yaw<input id="base-yaw" type="number" step="0.1" value="0" /></label>
-          <label class="field">Dur(s)<input id="base-dur" type="number" step="0.1" value="1.0" /></label>
-        </div>
-        <button id="btn-exec-base" class="btn primary full">Execute Base Move</button>
-      </section>
-
-      <section class="card" id="sec-camera-rig" hidden>
-        <div class="card-head">
-          <h2>Cameras &amp; Optics</h2>
-          <div class="btn-group">
-            <button id="btn-cam-add" class="btn sm">+ Add</button>
-            <button id="btn-cam-remove" class="btn sm danger">Del</button>
+            <div class="grid-4">
+              <label class="field">x (m)<input id="arr-x" type="number" step="0.01" /></label>
+              <label class="field">y (m)<input id="arr-y" type="number" step="0.01" /></label>
+              <label class="field">z (m)<input id="arr-z" type="number" step="0.005" /></label>
+              <label class="field">Turn (deg)<input id="arr-yaw" type="number" step="5" /></label>
+            </div>
+            <p class="hint" id="arrange-moved">Nothing moved yet.</p>
+            <div class="btn-group">
+              <button id="btn-arr-discard" class="btn" disabled>Discard changes</button>
+              <button id="btn-arr-save" class="btn primary" disabled>Save to scene file</button>
+            </div>
           </div>
         </div>
-        <div id="cam-tabs" class="tab-row"></div>
-        <div class="btn-row">
-          <button id="btn-mode-robot" class="btn sm active" title="Attach 3D gizmo to robot TCP">Gizmo: Robot</button>
-          <button id="btn-mode-cam-pos" class="btn sm" title="Drag selected camera in 3D">Gizmo: Cam</button>
-          <button id="btn-mode-cam-aim" class="btn sm" title="Drag where selected camera aims">Gizmo: Aim</button>
+
+        <div class="block" id="sec-camera-rig" hidden>
+          <div class="block-head">
+            <h2>Cameras</h2>
+            <div class="btn-group">
+              <button id="btn-cam-add" class="btn sm">Add camera</button>
+              <button id="btn-cam-remove" class="btn sm danger">Delete</button>
+            </div>
+          </div>
+          <div id="cam-tabs" class="tab-row" aria-label="Camera to edit"></div>
+          <div class="field-label">Drag in 3D view</div>
+          <div class="btn-group">
+            <button id="btn-mode-robot" class="btn sm active" title="The arrows move the robot's target hand">Robot hand</button>
+            <button id="btn-mode-cam-pos" class="btn sm" title="The arrows move the selected camera">Camera</button>
+            <button id="btn-mode-cam-aim" class="btn sm" title="The arrows move the point the camera looks at">Camera aim</button>
+          </div>
+          <div class="row-2">
+            <label class="field">Who sees it
+              <select id="cam-role">
+                <option value="robot">Robot camera</option>
+                <option value="spectator">Spectator (you only)</option>
+              </select>
+            </label>
+            <label class="field">Attached to
+              <select id="cam-parent"></select>
+            </label>
+          </div>
+          <div class="grid-3">
+            <label class="field">Position x (m)<input id="cam-px" type="number" step="0.02" /></label>
+            <label class="field">y (m)<input id="cam-py" type="number" step="0.02" /></label>
+            <label class="field">z (m)<input id="cam-pz" type="number" step="0.02" /></label>
+          </div>
+          <div class="grid-3">
+            <label class="field">Looks at x (m)<input id="cam-ax" type="number" step="0.02" /></label>
+            <label class="field">y (m)<input id="cam-ay" type="number" step="0.02" /></label>
+            <label class="field">z (m)<input id="cam-az" type="number" step="0.02" /></label>
+          </div>
+          <details class="fold">
+            <summary>Lens and image size</summary>
+            <div class="row-2">
+              <label class="field">Sensor
+                <select id="cam-preset">
+                  <option value="">Custom</option>
+                </select>
+              </label>
+              <label class="field">Roll (deg)
+                <input id="cam-roll" type="number" step="1" value="0" />
+              </label>
+            </div>
+            <div class="row-2">
+              <label class="field">Lens defined by
+                <select id="cam-fov-mode">
+                  <option value="fovy_deg">Vertical field of view</option>
+                  <option value="pinhole">Calibrated fx, fy, cx, cy</option>
+                </select>
+              </label>
+              <label class="field" id="wrap-cam-fov">Field of view (deg)
+                <input id="cam-fov-val" type="number" min="10" max="160" step="1" value="58" />
+              </label>
+            </div>
+            <div class="grid-4" id="wrap-cam-pinhole" hidden>
+              <label class="field">fx<input id="cam-fx" type="number" step="1" /></label>
+              <label class="field">fy<input id="cam-fy" type="number" step="1" /></label>
+              <label class="field">cx<input id="cam-cx" type="number" step="1" /></label>
+              <label class="field">cy<input id="cam-cy" type="number" step="1" /></label>
+            </div>
+            <div class="grid-4">
+              <label class="field">Width (px)<input id="cam-w" type="number" min="64" max="1920" step="16" value="640" /></label>
+              <label class="field">Height (px)<input id="cam-h" type="number" min="64" max="1440" step="16" value="480" /></label>
+              <label class="field">Near (m)<input id="cam-dmin" type="number" min="0.02" step="0.02" value="0.10" /></label>
+              <label class="field">Far (m)<input id="cam-dmax" type="number" min="0.2" step="0.2" value="5.0" /></label>
+            </div>
+            <div class="row-inline">
+              <label class="check"><input id="cam-depth" type="checkbox" /> Depth image too</label>
+              <span id="cam-optics-badge" class="tag quiet">-</span>
+            </div>
+          </details>
+          <div class="row-inline">
+            <button id="btn-export-cameras" class="btn sm">Save cameras.toml</button>
+            <button id="btn-copy-cameras" class="btn sm">Copy</button>
+            <label class="check" title="The saved file replaces the rig's cameras instead of adding to them"><input id="chk-cam-replace" type="checkbox" /> Replace rig cameras</label>
+          </div>
+          <pre id="cam-export-code" class="code" hidden></pre>
         </div>
-        <div class="row-2">
-          <label class="field">Role
-            <select id="cam-role">
-              <option value="robot">robot (agent + obs)</option>
-              <option value="spectator">spectator (UI only)</option>
-            </select>
-          </label>
-          <label class="field">Parent Frame
-            <select id="cam-parent"></select>
-          </label>
+
+        <div class="block">
+          <h2>Show in 3D view</h2>
+          <div class="checks">
+            <label class="check"><input id="chk-frustums" type="checkbox" checked /> Camera view cones</label>
+            <label class="check"><input id="chk-colliders" type="checkbox" /> Collision shapes</label>
+            <label class="check"><input id="chk-wireframe" type="checkbox" /> Wireframe</label>
+            <label class="check"><input id="chk-axes" type="checkbox" checked /> World axes</label>
+          </div>
         </div>
-        <div class="grid-3">
-          <label class="field">Pos X (m)<input id="cam-px" type="number" step="0.02" /></label>
-          <label class="field">Pos Y (m)<input id="cam-py" type="number" step="0.02" /></label>
-          <label class="field">Pos Z (m)<input id="cam-pz" type="number" step="0.02" /></label>
-        </div>
-        <div class="grid-3">
-          <label class="field">Aim X (m)<input id="cam-ax" type="number" step="0.02" /></label>
-          <label class="field">Aim Y (m)<input id="cam-ay" type="number" step="0.02" /></label>
-          <label class="field">Aim Z (m)<input id="cam-az" type="number" step="0.02" /></label>
-        </div>
-        <div class="row-2">
-          <label class="field">Sensor Preset
-            <select id="cam-preset">
-              <option value="">Custom FOV / Pinhole</option>
-            </select>
-          </label>
-          <label class="field">Roll (deg)
-            <input id="cam-roll" type="number" step="1" value="0" />
-          </label>
-        </div>
-        <div class="row-2">
-          <label class="field">Optics Mode
-            <select id="cam-fov-mode">
-              <option value="fovy_deg">Vertical FOV (deg)</option>
-              <option value="pinhole">Calibrated fx/fy/cx/cy</option>
-            </select>
-          </label>
-          <label class="field" id="wrap-cam-fov">FOV (deg)
-            <input id="cam-fov-val" type="number" min="10" max="160" step="1" value="58" />
-          </label>
-        </div>
-        <div class="grid-4" id="wrap-cam-pinhole" hidden>
-          <label class="field">fx<input id="cam-fx" type="number" step="1" /></label>
-          <label class="field">fy<input id="cam-fy" type="number" step="1" /></label>
-          <label class="field">cx<input id="cam-cx" type="number" step="1" /></label>
-          <label class="field">cy<input id="cam-cy" type="number" step="1" /></label>
-        </div>
-        <div class="grid-4">
-          <label class="field">W (px)<input id="cam-w" type="number" min="64" max="1920" step="16" value="640" /></label>
-          <label class="field">H (px)<input id="cam-h" type="number" min="64" max="1440" step="16" value="480" /></label>
-          <label class="field">Min D (m)<input id="cam-dmin" type="number" min="0.02" step="0.02" value="0.10" /></label>
-          <label class="field">Max D (m)<input id="cam-dmax" type="number" min="0.2" step="0.2" value="5.0" /></label>
-        </div>
-        <div class="row-inline">
-          <label class="inline-chk"><input id="cam-depth" type="checkbox" /> RGB-D Depth</label>
-          <span id="cam-optics-badge" class="pill muted">-</span>
-        </div>
-        <div class="row-inline">
-          <label class="inline-chk"><input id="chk-cam-replace" type="checkbox" /> replace=true</label>
-          <button id="btn-export-cameras" class="btn sm primary">Save cameras.toml</button>
-          <button id="btn-copy-cameras" class="btn sm">Copy</button>
-        </div>
-        <pre id="cam-export-code" class="code-box small" hidden></pre>
       </section>
 
-      <section class="card" id="sec-cli-preview">
-        <div class="card-head">
-          <h2>Next homunculus CLI Command</h2>
-          <button id="btn-copy-next-cli" class="btn sm">Copy</button>
+      <!-- ============================== Teach ============================== -->
+      <section class="page" data-page="teach" role="tabpanel" hidden>
+        <h1>Teach</h1>
+        <p class="lede">Pick a target, move the hand to it, then use the gripper. Each move adds a step to Program.</p>
+
+        <div class="block" id="sec-cameras" hidden>
+          <h2>Pick a target</h2>
+          <div class="row-inline">
+            <select id="sel-obs-cam" aria-label="Camera to take a picture with"></select>
+            <button id="btn-observe" class="btn">Take picture</button>
+          </div>
+          <div class="picture">
+            <img id="obs-img" alt="Picture from the robot camera. Click to pick a 3D point." hidden />
+            <p id="obs-placeholder">Take a picture, then click the spot you want the hand to reach.</p>
+            <div class="btn-group picture-mode" id="obs-modality-group" hidden>
+              <button id="btn-obs-rgb" class="btn sm active">Color</button>
+              <button id="btn-obs-depth" class="btn sm">Depth</button>
+            </div>
+          </div>
+          <p id="click-readout" class="readout">No point picked yet.</p>
+          <div id="vis-hud" class="tags" hidden></div>
+          <div class="row-inline">
+            <label class="field narrow">Hover above it (m)
+              <input id="inp-snap-dz" type="number" step="0.01" value="0.08" />
+            </label>
+            <button id="btn-snap-click" class="btn" disabled>Put target here</button>
+          </div>
+          <details class="fold">
+            <summary>Picture options</summary>
+            <label class="field narrow">Table height if nothing is hit (m)
+              <input id="inp-plane-z" type="number" step="0.01" value="0.0" />
+            </label>
+            <label class="check"><input id="chk-record-obs" type="checkbox" /> Save each picture as a step</label>
+          </details>
         </div>
-        <pre id="next-cli-code" class="code-box"># Drag a gizmo or move a slider...</pre>
+
+        <div class="block" id="sec-pose" hidden>
+          <div class="block-head">
+            <h2>Move the hand</h2>
+            <span id="ik-badge" class="tag quiet">idle</span>
+          </div>
+          <div id="pose-target-tabs" class="tab-row" aria-label="Hand to move"></div>
+          <div class="grid-3">
+            <label class="field">x (m)<input id="pos-x" type="number" step="0.005" /></label>
+            <label class="field">y (m)<input id="pos-y" type="number" step="0.005" /></label>
+            <label class="field">z (m)<input id="pos-z" type="number" step="0.005" /></label>
+          </div>
+          <div class="row-2">
+            <label class="field">Speed (m/s)
+              <input id="pose-speed" type="number" step="0.01" value="0.12" />
+            </label>
+            <div class="field">Arrows in 3D view
+              <div class="btn-group">
+                <button id="btn-gizmo-translate" class="btn sm active" title="Shortcut: W">Move</button>
+                <button id="btn-gizmo-rotate" class="btn sm" title="Shortcut: E">Rotate</button>
+                <button id="btn-gizmo-snap-cur" class="btn sm" title="Put the target back on the robot's actual hand">Reset</button>
+              </div>
+            </div>
+          </div>
+          <details class="fold">
+            <summary>Orientation and frame</summary>
+            <div class="row-2">
+              <label class="field">Coordinates are
+                <select id="pose-mode">
+                  <option value="abs">Absolute</option>
+                  <option value="delta">Relative to the hand</option>
+                </select>
+              </label>
+              <label class="field">Measured in frame
+                <select id="pose-frame"></select>
+              </label>
+            </div>
+            <div class="grid-4">
+              <label class="field">qx<input id="quat-x" type="number" step="0.01" /></label>
+              <label class="field">qy<input id="quat-y" type="number" step="0.01" /></label>
+              <label class="field">qz<input id="quat-z" type="number" step="0.01" /></label>
+              <label class="field">qw<input id="quat-w" type="number" step="0.01" /></label>
+            </div>
+          </details>
+          <div class="row-inline">
+            <input id="pose-label" type="text" placeholder="Name this step (optional)" aria-label="Step name" />
+            <button id="btn-exec-pose" class="btn primary">Move hand</button>
+          </div>
+        </div>
+
+        <div class="block" id="sec-gripper" hidden>
+          <div class="block-head">
+            <h2>Gripper</h2>
+            <span id="gripper-val" class="tag quiet">-</span>
+          </div>
+          <input id="gripper-slider" type="range" min="0" max="0.08" step="0.001" value="0.04" aria-label="Gripper width" />
+          <div class="row-inline">
+            <div class="btn-group">
+              <button id="btn-grip-open" class="btn sm">Open</button>
+              <button id="btn-grip-half" class="btn sm">Half</button>
+              <button id="btn-grip-close" class="btn sm">Close</button>
+            </div>
+            <button id="btn-exec-grasp" class="btn" hidden>Grasp</button>
+            <button id="btn-exec-gripper" class="btn primary">Set gripper</button>
+          </div>
+        </div>
+
+        <div class="block" id="sec-hand" hidden>
+          <h2>Hand postures</h2>
+          <div id="hand-posture-btns" class="btn-group"></div>
+        </div>
+
+        <div class="block" id="sec-base" hidden>
+          <h2>Drive the base</h2>
+          <div class="grid-4">
+            <label class="field">Forward (m/s)<input id="base-fwd" type="number" step="0.05" value="0.15" /></label>
+            <label class="field">Left (m/s)<input id="base-left" type="number" step="0.05" value="0" /></label>
+            <label class="field">Turn (rad/s)<input id="base-yaw" type="number" step="0.1" value="0" /></label>
+            <label class="field">For (s)<input id="base-dur" type="number" step="0.1" value="1.0" /></label>
+          </div>
+          <button id="btn-exec-base" class="btn primary">Drive base</button>
+        </div>
+
+        <details class="block fold" id="sec-joints" hidden>
+          <summary>Move individual joints</summary>
+          <div class="row-2">
+            <label class="field">Motion type
+              <select id="joint-profile-mode"></select>
+            </label>
+            <label class="field" id="wrap-speed-scale">Speed (0 to 1)
+              <input id="joint-speed-scale" type="number" min="0.05" max="1" step="0.05" value="1.0" />
+            </label>
+            <label class="field" id="wrap-duration" hidden>Takes (s)
+              <input id="joint-duration" type="number" min="0.1" max="30" step="0.1" value="1.5" />
+            </label>
+          </div>
+          <div id="joint-sliders" class="sliders"></div>
+          <div class="row-inline">
+            <input id="joint-label" type="text" placeholder="Name this step (optional)" aria-label="Step name" />
+            <button id="btn-exec-joints" class="btn primary">Move joints</button>
+          </div>
+        </details>
+
+        <div class="block" id="sec-cli-preview">
+          <div class="block-head">
+            <h2>Command for this move</h2>
+            <button id="btn-copy-next-cli" class="btn sm">Copy</button>
+          </div>
+          <pre id="next-cli-code" class="code">Drag the target or change a value to see the command.</pre>
+        </div>
+      </section>
+
+      <!-- ============================== Export ============================== -->
+      <section class="page" data-page="export" role="tabpanel" hidden>
+        <h1>Export</h1>
+        <p class="lede">The steps from Start to the step selected in Program become one script. To export a different take, select its last step first.</p>
+
+        <div class="block">
+          <div class="block-head">
+            <h2>Script</h2>
+            <button id="btn-copy-branch-cli" class="btn sm">Copy</button>
+          </div>
+          <pre id="branch-cli-code" class="code tall">No steps yet. Make a move on Teach.</pre>
+          <div class="row-inline">
+            <button id="btn-export-dataset" class="btn">Save dataset</button>
+            <button id="btn-export-oracle" class="btn primary">Save oracle.sh</button>
+          </div>
+          <p id="export-status" class="readout"></p>
+        </div>
+
+        <div class="block" id="sec-perturb" hidden>
+          <h2>Disturbances</h2>
+          <p>Start an alternate take from a disturbed state, so the dataset also shows recovery.</p>
+          <select id="sel-pert-kind" aria-label="Disturbance"></select>
+          <div id="pert-params" class="grid-2"></div>
+          <button id="btn-fork" class="btn">Disturb and branch</button>
+        </div>
       </section>
     </aside>
 
-    <!-- Center Pane: 3D Viewport + Camera PiP -->
-    <section class="center-pane">
+    <!-- ============================== 3D view ============================== -->
+    <section class="screen" aria-label="3D view">
       <div class="viewport-wrap">
         <canvas id="gl-canvas"></canvas>
+        <div class="view-chips" id="view-chips" role="group" aria-label="Look through"></div>
+        <select id="sel-view-cam" hidden aria-hidden="true">
+          <option value="__orbit__">Free view</option>
+        </select>
         <div id="remote-overlay" class="remote-overlay" hidden>
           <div>
-            <h3>Remote Service Mode (No Local MjModel)</h3>
-            <p>All controls execute live through <code>homunculus</code> HTTP v1 and export pure CLI scripts. Use the Camera PiP below to capture &amp; click-to-unproject.</p>
+            <h3>Connected to a running robot service</h3>
+            <p>There is no local 3D scene. Moves run on the service, and the script still exports. Use <em>Take picture</em> on Teach to see through the cameras.</p>
           </div>
         </div>
-        <div class="hud-bar">
-          <span id="sim-time-pill" class="pill">t = 0.000 s</span>
-          <span id="status-toast" class="toast">Ready</span>
+        <div class="hud">
+          <span id="sim-time-pill" class="hud-time">t = 0.000 s</span>
+          <span id="status-toast" class="hud-status" role="status" aria-live="polite">Starting</span>
         </div>
       </div>
-
-      <section class="cam-strip" id="sec-cameras" hidden>
-        <div class="cam-controls">
-          <strong>Robot Camera &amp; Click-to-Unproject</strong>
-          <select id="sel-obs-cam"></select>
-          <div class="btn-group" id="obs-modality-group" hidden>
-            <button id="btn-obs-rgb" class="btn sm active">RGB</button>
-            <button id="btn-obs-depth" class="btn sm">Depth</button>
-          </div>
-          <label class="inline-field">Plane Z (m)
-            <input id="inp-plane-z" type="number" step="0.01" value="0.0" style="width:68px" />
-          </label>
-          <label class="inline-chk"><input id="chk-record-obs" type="checkbox" /> Record step</label>
-          <button id="btn-observe" class="btn sm primary">Capture</button>
-          <label class="inline-field">Snap +Z (m)
-            <input id="inp-snap-dz" type="number" step="0.01" value="0.08" style="width:64px" />
-          </label>
-          <button id="btn-snap-click" class="btn sm" disabled>Snap Gizmo</button>
-          <span id="click-readout" class="muted mono">Click image to unproject 3D point</span>
-        </div>
-        <div id="vis-hud" class="vis-hud" hidden></div>
-        <div class="cam-image-wrap">
-          <img id="obs-img" alt="Robot camera frame" hidden />
-          <div id="obs-placeholder" class="muted">Click Capture to inspect camera RGB and click-to-unproject into 3D space.</div>
-        </div>
-      </section>
     </section>
 
-    <!-- Right Pane: Checkpoint DAG, Branch CLI Script & Export -->
-    <aside class="pane right-pane">
-      <section class="card" id="sec-task-hud" hidden>
-        <div class="card-head"><h2>Task Grade &amp; Telemetry</h2></div>
-        <pre id="task-hud-json" class="code-box small">{}</pre>
-      </section>
-
-      <section class="card" id="sec-perturb" hidden>
-        <div class="card-head"><h2>Precarious Fork</h2></div>
-        <select id="sel-pert-kind"></select>
-        <div id="pert-params" class="grid-2"></div>
-        <button id="btn-fork" class="btn full">Fork From Active Node</button>
-      </section>
-
-      <section class="card grow">
-        <div class="card-head">
-          <h2>Checkpoint DAG</h2>
-          <span id="dag-count" class="pill muted">1 node</span>
-        </div>
-        <div id="dag-list" class="dag-list"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <h2>Branch homunculus CLI (root → active)</h2>
-          <button id="btn-copy-branch-cli" class="btn sm">Copy</button>
-        </div>
-        <pre id="branch-cli-code" class="code-box tall"># Execute steps to build an oracle...</pre>
-        <div class="btn-row">
-          <button id="btn-export-oracle" class="btn primary">Export oracle.sh</button>
-          <button id="btn-export-dataset" class="btn">Export Dataset</button>
-        </div>
-        <div id="export-status" class="muted small-text"></div>
-      </section>
+    <!-- ============================== Program ============================== -->
+    <aside class="program" aria-label="Program">
+      <div class="program-head">
+        <h2>Program</h2>
+        <span id="dag-count" class="tag quiet">1 step</span>
+      </div>
+      <div class="block task-check" id="sec-task-hud" hidden>
+        <h3>Task check</h3>
+        <pre id="task-hud-json" class="code small">{}</pre>
+      </div>
+      <ol id="dag-list" class="steps"></ol>
+      <div class="program-foot">
+        <p class="hint">Click a step to go back to it. A move from there starts an alternate take.</p>
+        <button id="btn-reset" class="btn sm danger">Start over</button>
+      </div>
     </aside>
   </main>
 
-  <script type="module" src="/studio.js"></script>
+  <script type="module" src="/studio.js?v=4"></script>
 </body>
 </html>
