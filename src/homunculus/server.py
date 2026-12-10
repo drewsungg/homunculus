@@ -22,7 +22,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, Self
@@ -516,12 +516,19 @@ def _invalid_request(errors: list[dict[str, Any]]) -> RobotError:
 # --------------------------------------------------------------------------
 
 
-def load_backends(backend: str, options: dict[str, str]) -> dict[str, Backend]:
+def load_backends(
+    backend: str,
+    options: Mapping[str, str],
+    *,
+    defaults: Mapping[str, str] | None = None,
+) -> dict[str, Backend]:
     """The robots a service offers: robot IDs mapped to backends, from a built-in name, an installed
     `homunculus.backends` entry point, `MODULE:FUNCTION`, or `path/to/file.py:FUNCTION`.
 
     The function is called with the --backend-arg options as keyword arguments, all strings, and returns the
-    mapping. Its module loads only now, so a backend's dependencies are needed only when it is chosen.
+    mapping. Entries in `defaults` are forwarded only when the caller did not set them and the factory
+    explicitly declares that parameter by name. Its module loads only now, so a backend's dependencies are
+    needed only when it is chosen.
     """
     absorb_mod.activate_plugins()
     available = dict(BUILT_IN)
@@ -563,12 +570,22 @@ def load_backends(backend: str, options: dict[str, str]) -> dict[str, Backend]:
     if not callable(factory):
         raise StartupError(f"{module_name} has no function named {function!r}")
     signature = inspect.signature(factory)
+    effective = dict(options)
+    if defaults:
+        for key, value in defaults.items():
+            param = signature.parameters.get(key)
+            if (
+                key not in effective
+                and param is not None
+                and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            ):
+                effective[key] = value
     try:
-        signature.bind(**options)
+        signature.bind(**effective)
     except TypeError as error:
         accepted = ", ".join(signature.parameters) or "none"
         raise StartupError(f"the {backend} backend {error} (its options: {accepted})") from None
-    robots = factory(**options)
+    robots = factory(**effective)
     if not isinstance(robots, dict) or not all(isinstance(robot, Backend) for robot in robots.values()):
         raise StartupError(f"{path} must return a dict of robot IDs to Backend instances")
     return robots
@@ -701,10 +718,11 @@ def serve(
         if host not in ("127.0.0.1", "localhost"):
             log.warning("listening on %s without TLS: tokens and commands cross the network in clear text", host)
         url = f"http://{host}:{listener.getsockname()[1]}"
-        effective_options = dict(backend_options)
-        if cameras is not None and backend == "mujoco" and "cameras" not in effective_options:
-            effective_options["cameras"] = str(cameras)
-        backends = load_backends(backend, effective_options)
+        backends = load_backends(
+            backend,
+            backend_options,
+            defaults={"cameras": str(cameras)} if cameras is not None else None,
+        )
         for robot in backends.values():
             resources.enter_context(robot)
         runtimes = {}

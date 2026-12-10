@@ -35,6 +35,7 @@ would, and reports what was measured.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import itertools
 import json
@@ -44,7 +45,7 @@ import struct
 import tempfile
 import threading
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
@@ -205,6 +206,14 @@ def robots(
 
 def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> dict[str, ResolvedCamera]:
     """Apply body calibration, URDF servo/home synthesis, contact hulls, and manifest `[cameras.*]` before compile."""
+    if rig.model is None:
+        raise StartupError(f"rig {folder} has no MuJoCo/URDF `model` to compile")
+    arm_joints = list(rig.arm) if rig.arm is not None else [j for group in rig.arms.values() for j in group.joints]
+    controlled_joints = [
+        *arm_joints,
+        *rig.gripper,
+        *(j for group in rig.hands.values() for j in group.joints),
+    ]
     is_urdf = rig.model.lower().endswith(".urdf")
     for transform in rig.body_transform:
         body = spec.body(transform.body)
@@ -216,7 +225,7 @@ def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> dict[str,
     if is_urdf:
         # Raw URDFs ship without MuJoCo actuators or lighting; synthesize position servos so they drive immediately.
         existing_targets = {act.target for act in spec.actuators}
-        for jname in (*rig.arm, *rig.gripper):
+        for jname in controlled_joints:
             jnt = spec.joint(jname)
             if jnt is None:
                 raise StartupError(f"the MuJoCo model has no joint named {jname!r}")
@@ -237,12 +246,12 @@ def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> dict[str,
             spec.worldbody.add_light(pos=[0.0, 0.0, 2.5], dir=[0.0, 0.0, -1.0])
 
     if rig.arm_gravity_feedforward:
-        arm_bodies = {spec.joint(name).parent.name for name in rig.arm}
+        arm_bodies = {spec.joint(name).parent.name for name in arm_joints}
         for body in spec.bodies:
             if body.name != "world" and (body.name in arm_bodies or body.parent.gravcomp):
                 body.gravcomp = 1.0
         for actuator in spec.actuators:
-            if actuator.target in rig.arm:
+            if actuator.target in arm_joints:
                 joint = spec.joint(actuator.target)
                 joint.actgravcomp = True
                 joint.actfrcrange = actuator.forcerange
@@ -270,16 +279,22 @@ def configure_rig(spec: mujoco.MjSpec, folder: Path, rig: rigs.Rig) -> dict[str,
             raise StartupError(f"cannot read collision hulls in {path}: {error}") from error
         spec.delete(geom)
 
-    if spec.key("home") is None and (is_urdf or rig.home):
+    home_positions: dict[str, float] = {}
+    for group in (*rig.arms.values(), *rig.hands.values()):
+        if group.home is not None:
+            home_positions.update(zip(group.joints, group.home, strict=True))
+    home_positions.update(rig.home)
+
+    if spec.key("home") is None and (is_urdf or home_positions):
         tmp_model = spec.compile()
         qpos = np.zeros(tmp_model.nq, dtype=float)
         ctrl = np.zeros(tmp_model.nu, dtype=float)
-        for jname in (*rig.arm, *rig.gripper):
+        for jname in controlled_joints:
             jid = tmp_model.joint(jname).id
             qadr = int(tmp_model.jnt_qposadr[jid])
             lo, hi = float(tmp_model.jnt_range[jid, 0]), float(tmp_model.jnt_range[jid, 1])
             default_q = float(np.clip(0.0, lo, hi)) if tmp_model.jnt_limited[jid] else 0.0
-            q_val = float(rig.home[jname]) if jname in rig.home else default_q
+            q_val = float(home_positions[jname]) if jname in home_positions else default_q
             qpos[qadr] = q_val
             for a in range(tmp_model.nu):
                 is_joint_act = tmp_model.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_JOINT
@@ -312,16 +327,26 @@ def _robot_root_bodies(spec: mujoco.MjSpec, rig: rigs.Rig) -> set[str]:
         if cur is not None and cur.name != "world":
             roots.add(cur.name)
 
-    for jname in (*rig.arm, *rig.gripper):
+    for jname in (
+        *(rig.arm or ()),
+        *(j for group in rig.arms.values() for j in group.joints),
+        *rig.gripper,
+        *(j for group in rig.hands.values() for j in group.joints),
+    ):
         joint = spec.joint(jname)
         if joint is not None:
             add_root(joint.parent)
-    if rig.tool_site is not None:
-        site = spec.site(rig.tool_site)
+    for site_name in (
+        *(s for s in (rig.tool_site,) if s is not None),
+        *(g.tool_site for g in rig.arms.values() if g.tool_site is not None),
+    ):
+        site = spec.site(site_name)
         if site is not None:
             add_root(site.parent)
         else:
-            add_root(spec.body(rig.tool_site))
+            add_root(spec.body(site_name))
+    if rig.base is not None:
+        add_root(spec.body(rig.base.link))
     for cname, cspec in rig.cameras.items():
         if cspec.parent_frame != "world":
             add_root(spec.body(cspec.parent_frame))
@@ -403,14 +428,14 @@ class _Arrangeable:
 
 
 def _arrangeable_bodies(
-    model: mujoco.MjModel, folder: Path, rig: rigs.Rig, scene: Path | None, robot_roots: set[int]
+    model: mujoco.MjModel, folder: Path, rig_model: str, scene: Path | None, robot_roots: set[int]
 ) -> dict[str, _Arrangeable]:
     """Find the top-level world bodies outside the robot, each with the MJCF file and `<body name>` placing it.
 
     Only bodies written directly under `<worldbody>` count, so their `pos`/`quat` attributes are world poses and
     Studio can write an arranged pose straight back.
     """
-    main, prefix = (scene, "env_") if scene is not None else (folder / rig.model, "")
+    main, prefix = (scene, "env_") if scene is not None else (folder / rig_model, "")
     files = [main]
     found: dict[str, _Arrangeable] = {}
     seen: set[Path] = set()
@@ -444,7 +469,20 @@ def _arrangeable_bodies(
                 )
     return found
 
-def compile_rig(
+
+@dataclass(frozen=True)
+class RigSpec:
+    """Staged MuJoCo `MjSpec` for a rig inside a context-managed staging directory."""
+
+    spec: mujoco.MjSpec
+    staging_dir: Path
+    revisions: dict[str, str]
+    resolved_cameras: dict[str, ResolvedCamera]
+    replaced_cameras: bool
+
+
+@contextlib.contextmanager
+def build_rig_spec(
     folder: Path,
     rig: rigs.Rig,
     *,
@@ -454,8 +492,14 @@ def compile_rig(
     mount_quat: Sequence[float] | None = None,
     camera_overlay: CameraRig | None = None,
     authoring: bool = False,
-) -> tuple[mujoco.MjModel, dict[str, str], dict[str, ResolvedCamera], bool]:
-    """Compile a body folder (MJCF or URDF, optional task `scene`, optional `camera_overlay`) into `MjModel`."""
+) -> Iterator[RigSpec]:
+    """Stage a body folder (MJCF or URDF, Menagerie files, optional `scene` and `camera_overlay`) into `MjSpec`.
+
+    `RigSpec.staging_dir` stays alive for the `with` block so callers can compile (`spec.compile()`) or export
+    meshes and textures from one staged tree without duplicating Menagerie setup or calling private helpers.
+    """
+    if rig.model is None:
+        raise StartupError(f"rig {folder} has no MuJoCo/URDF `model` to compile")
     with tempfile.TemporaryDirectory(prefix="homunculus-rig-") as temporary:
         side_by_side = Path(temporary)
         for entry in folder.iterdir():
@@ -530,9 +574,44 @@ def compile_rig(
                         quat=[1.0, 0.0, 0.0, 0.0],
                         fovy=58.0,
                     )
-            return spec.compile(), revisions, resolved_cameras, replaced_any
         except ValueError as error:
             raise StartupError(f"cannot load the model {rig.model} of the rig {folder}: {error}") from None
+        yield RigSpec(
+            spec=spec,
+            staging_dir=side_by_side,
+            revisions=revisions,
+            resolved_cameras=resolved_cameras,
+            replaced_cameras=replaced_any,
+        )
+
+
+def compile_rig(
+    folder: Path,
+    rig: rigs.Rig,
+    *,
+    scene: Path | None = None,
+    mount: str | None = None,
+    mount_pos: Sequence[float] | None = None,
+    mount_quat: Sequence[float] | None = None,
+    camera_overlay: CameraRig | None = None,
+    authoring: bool = False,
+) -> tuple[mujoco.MjModel, dict[str, str], dict[str, ResolvedCamera], bool]:
+    """Compile a body folder (MJCF or URDF, optional task `scene`, optional `camera_overlay`) into `MjModel`."""
+    with build_rig_spec(
+        folder,
+        rig,
+        scene=scene,
+        mount=mount,
+        mount_pos=mount_pos,
+        mount_quat=mount_quat,
+        camera_overlay=camera_overlay,
+        authoring=authoring,
+    ) as built:
+        try:
+            model = built.spec.compile()
+        except ValueError as error:
+            raise StartupError(f"cannot load the model {rig.model} of the rig {folder}: {error}") from None
+        return model, built.revisions, built.resolved_cameras, built.replaced_cameras
 
 
 @dataclass
@@ -598,6 +677,8 @@ class MujocoBackend(Backend):
         self._clock_mode: Literal["realtime", "stepped"] = clock_mode
         self._authoring = authoring
         self._hooks = hooks
+        if rig.model is None or not rig.arm:
+            raise StartupError(f"rig {folder} requires `model` and `arm` for the MuJoCo backend")
         arm, gripper = rig.arm, rig.gripper
         rig_robot_cameras = rig.robot_camera_names()
 
@@ -759,7 +840,7 @@ class MujocoBackend(Backend):
                 max_settle_wait_s=2.0,
             )
         robot_roots = {int(model.body_rootid[model.jnt_bodyid[model.joint(name).id]]) for name in all_joints}
-        self._arrangeable = _arrangeable_bodies(model, folder, rig, scene, robot_roots) if authoring else {}
+        self._arrangeable = _arrangeable_bodies(model, folder, rig.model, scene, robot_roots) if authoring else {}
         self._arranged: set[str] = set()
         self._reset()
 

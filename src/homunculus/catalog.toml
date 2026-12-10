@@ -1,5 +1,6 @@
-# Official internal embodiment plugins living in this repository's `packages/` workspace.
-# Installed on demand via `homunculus absorb <name>` into `$HOMUNCULUS_HOME/plugins/py<X.Y>/`.
+# Official embodiment & backend plugins installed on demand via `homunculus absorb <name>` into
+# `$HOMUNCULUS_HOME/plugins/py<X.Y>/`. Each `[bodies.<name>]` entry inherits the top-level `repo`
+# and `ref` unless it overrides `repo`, `ref`, or omits `subdirectory` (for repo-root packages).
 
 repo = "https://github.com/kyle-compute/homunculus.git"
 ref = "main"
