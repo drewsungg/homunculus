@@ -641,10 +641,11 @@ def _open_local_driver(spec: LocalLaunch, studio_home: Path, cache_dir: Path) ->
         clock_mode: Literal["stepped", "realtime"] = spec.clock_mode
         manual_clock: ManualClock | None = None
         if spec.backend is not None:
-            b_args = dict(spec.backend_args)
-            if spec.backend == "mujoco" and spec.cameras is not None and "cameras" not in b_args:
-                b_args["cameras"] = str(spec.cameras)
-            backends = load_backends(spec.backend, b_args)
+            backends = load_backends(
+                spec.backend,
+                spec.backend_args,
+                defaults={"cameras": str(spec.cameras)} if spec.cameras is not None else None,
+            )
             for b in backends.values():
                 resources.enter_context(b)
             if spec.robot_id is not None:

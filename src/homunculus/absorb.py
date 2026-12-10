@@ -38,6 +38,8 @@ class BodyEntry:
     package: str
     subdirectory: str
     description: str
+    repo: str | None = None
+    ref: str | None = None
     aliases: tuple[str, ...] = ()
     backends: tuple[str, ...] = ()
     rigs: tuple[str, ...] = ()
@@ -148,11 +150,15 @@ def load_catalog() -> Catalog:
     raw = tomllib.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
     bodies: dict[str, BodyEntry] = {}
     for name, cfg in raw.get("bodies", {}).items():
+        repo_val = cfg.get("repo")
+        ref_val = cfg.get("ref")
         bodies[name] = BodyEntry(
             name=name,
             package=str(cfg["package"]),
-            subdirectory=str(cfg["subdirectory"]),
+            subdirectory=str(cfg.get("subdirectory", "")),
             description=str(cfg.get("description", "")),
+            repo=str(repo_val) if repo_val else None,
+            ref=str(ref_val) if ref_val else None,
             aliases=tuple(str(a) for a in cfg.get("aliases", ())),
             backends=tuple(str(b) for b in cfg.get("backends", ())),
             rigs=tuple(str(r) for r in cfg.get("rigs", ())),
@@ -451,12 +457,19 @@ def absorb(
             editable = True
     elif entry is not None:
         workspace = _local_workspace_root()
-        local_pkg = (workspace / entry.subdirectory) if workspace is not None else None
+        local_pkg = (
+            workspace / entry.subdirectory
+            if workspace is not None and entry.repo is None and entry.subdirectory
+            else None
+        )
         if local_pkg is not None and (local_pkg / "pyproject.toml").is_file():
             install_spec = str(local_pkg)
             editable = True
         else:
-            install_spec = f"{entry.package} @ git+{cat.repo}@{cat.ref}#subdirectory={entry.subdirectory}"
+            repo = entry.repo or cat.repo
+            ref = entry.ref or cat.ref
+            sub = f"#subdirectory={entry.subdirectory}" if entry.subdirectory else ""
+            install_spec = f"{entry.package} @ git+{repo}@{ref}{sub}"
     elif _is_direct_source(target):
         local = Path(target).expanduser()
         if local.is_dir() and (local / "pyproject.toml").is_file():
