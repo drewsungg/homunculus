@@ -130,6 +130,7 @@ class BaseSpec(Model):
     stop_speed_m_s: float = Field(default=0.02, gt=0.0)
     stop_yaw_rate_rad_s: float = Field(default=0.05, gt=0.0)
     settle_time_s: float = Field(default=0.2, gt=0.0)
+    brake_lead_s: float = Field(default=0.0, ge=0.0)
 
 
 class Rig(Model):

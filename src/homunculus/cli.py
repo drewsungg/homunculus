@@ -26,9 +26,9 @@ import textwrap
 import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -58,6 +58,7 @@ from .models import (
     ProfileBinding,
     RobotDescription,
     RobotError,
+    ServiceInfo,
     Session,
     StartConditions,
     Stream,
@@ -67,6 +68,7 @@ from .models import (
     ToolPoseGoal,
     TrajectoryPoint,
 )
+from .move import BaseMoveGoal
 from .runtime import StartupError
 from .smooth import JointSmoothGoal
 from .trace import (
@@ -191,6 +193,24 @@ def _limit_rows(binding: ProfileBinding) -> list[tuple[str, str]]:
     """What a binding accepts, one limit per row. A profile with no layout here, such as one a fork adds, shows
     every limit as its binding declares it."""
     limits = binding.limits
+    if limits.profile == "base.planar_move/1":
+        rows = [
+            ("command", f"relative move of {limits.control_point!r} in {', '.join(limits.frames)}"),
+            ("distance", f"up to {limits.max_distance_m:g} m, turn up to {math.degrees(limits.max_turn_rad):g} deg"),
+            (
+                "speed",
+                f"forward {limits.max_forward_m_s:g}, left {limits.max_left_m_s:g} m/s, "
+                f"yaw {limits.max_yaw_rate_rad_s:g} rad/s",
+            ),
+            (
+                "reached",
+                f"within {limits.position_tolerance_m:g} m and {math.degrees(limits.yaw_tolerance_rad):g} deg, "
+                f"settled {limits.settle_time_s:g} s",
+            ),
+        ]
+        if limits.brake_lead_s > 0:
+            rows.append(("brake lead", f"{limits.brake_lead_s:g} s"))
+        return rows
     if limits.profile == "base.planar_velocity/1":
         rows = [
             ("command", f"velocity of {limits.control_point!r} in {', '.join(limits.frames)}"),
@@ -288,6 +308,12 @@ def _description_text(d: RobotDescription) -> str:
                 ("management", ", ".join(d.management) or "none"),
             ]
         ),
+    ]
+    if d.backend.notes:
+        lines += ["", "notes"]
+        for note in d.backend.notes:
+            lines.append(textwrap.fill(note, _width(), initial_indent="  - ", subsequent_indent="    "))
+    lines += [
         "",
         "profiles",
     ]
@@ -600,34 +626,113 @@ def describe(args: argparse.Namespace) -> int:
     return OK
 
 
+def _crop_rgb_images(
+    observation: Observation, saved: list[Path], crop: tuple[int, int, int, int]
+) -> list[Path | None]:
+    from PIL import Image
+
+    x, y, w, h = crop
+    if x < 0 or y < 0 or w <= 0 or h <= 0:
+        raise UsageError("--crop requires X >= 0, Y >= 0, W > 0, H > 0")
+    out: list[Path | None] = []
+    for image, path in zip(observation.images, saved, strict=True):
+        if image.kind != "rgb":
+            out.append(None)
+            continue
+        with Image.open(path) as img:
+            left = min(x, img.width)
+            top = min(y, img.height)
+            right = min(x + w, img.width)
+            bottom = min(y + h, img.height)
+            if right <= left or bottom <= top:
+                raise UsageError(
+                    f"--crop {x} {y} {w} {h} is outside {image.sensor} image bounds {img.width}x{img.height}"
+                )
+            crop_path = path.with_name(f"{path.stem}_crop.jpg")
+            img.crop((left, top, right, bottom)).convert("RGB").save(crop_path, "JPEG", quality=92)
+            out.append(crop_path)
+    return out
+
+
+def _observation_moved(previous: Observation, current: Observation) -> bool:
+    """Return True if any valid base pose (>1 cm or >1 deg) or joint position (>0.01 rad) changed."""
+    for rid, sample in current.samples.items():
+        prior = previous.samples.get(rid)
+        if not sample.valid or prior is None or not prior.valid:
+            return True
+        cur_pos = sample.values.get("positions")
+        old_pos = prior.values.get("positions")
+        if not isinstance(cur_pos, Mapping) or not isinstance(old_pos, Mapping):
+            continue
+        if "x_m" in cur_pos and "y_m" in cur_pos and "x_m" in old_pos and "y_m" in old_pos:
+            dist = math.hypot(
+                float(cur_pos["x_m"]) - float(old_pos["x_m"]),
+                float(cur_pos["y_m"]) - float(old_pos["y_m"]),
+            )
+            if dist >= 0.01:
+                return True
+            if "yaw_rad" in cur_pos and "yaw_rad" in old_pos:
+                dyaw = abs(math.remainder(float(cur_pos["yaw_rad"]) - float(old_pos["yaw_rad"]), 2.0 * math.pi))
+                if dyaw >= math.radians(1.0):
+                    return True
+            continue
+        for joint, val in cur_pos.items():
+            if joint in old_pos and abs(float(val) - float(old_pos[joint])) >= 0.01:
+                return True
+    return False
+
+
 def observe(args: argparse.Namespace) -> int:
     if args.count is not None and args.count < 1:
         raise UsageError("--count must be at least 1")
     if args.follow and args.every <= 0:
         raise UsageError("--every must be greater than 0")
+    crop = tuple(args.crop) if args.crop is not None else None
+    if crop is not None and not args.camera:
+        raise UsageError("--crop requires --camera NAME (or --camera all)")
     directory = _abs_path(args.save) if args.save else TargetStore().home / "images"
     with _robot(args) as client:
         cameras = resolve_cameras(client.describe(), args.camera) if "all" in args.camera else list(args.camera)
         if not args.follow:
             observation = client.observe(cameras, args.after_sequence, args.wait)
             saved = client.save_images(observation, directory)
+            crops = _crop_rgb_images(observation, saved, crop) if crop is not None else [None] * len(saved)
             document = observation.model_dump(mode="json")
-            for image, path in zip(document["images"], saved, strict=True):
+            for image, path, crop_path in zip(document["images"], saved, crops, strict=True):
                 image["file"] = str(path)
-            _emit(args, document, _observation_text(observation, saved))
+                if crop_path is not None:
+                    image["crop_file"] = str(crop_path)
+            text = _observation_text(observation, saved)
+            crop_lines = [f"  crop: {p}" for p in crops if p is not None]
+            if crop_lines:
+                text += "\n" + "\n".join(crop_lines)
+            _emit(args, document, text)
             return OK
         seen = 0
+        previous: Observation | None = None
         while args.count is None or seen < args.count:
             started = time.monotonic()
             observation = client.observe(cameras)
             saved = client.save_images(observation, directory)
+            crops = _crop_rgb_images(observation, saved, crop) if crop is not None else [None] * len(saved)
+            unchanged = previous is not None and not _observation_moved(previous, observation)
+            previous = observation
             document = observation.model_dump(mode="json")
-            for image, path in zip(document["images"], saved, strict=True):
+            for image, path, crop_path in zip(document["images"], saved, crops, strict=True):
                 image["file"] = str(path)
+                if crop_path is not None:
+                    image["crop_file"] = str(crop_path)
+            if unchanged:
+                document["unchanged"] = True
+                print("warning: robot pose unchanged since previous capture", file=sys.stderr, flush=True)
             if args.json:
                 print(json.dumps(document), flush=True)
             else:
-                print(_observation_text(observation, saved), flush=True)
+                text = _observation_text(observation, saved)
+                crop_lines = [f"  crop: {p}" for p in crops if p is not None]
+                if crop_lines:
+                    text += "\n" + "\n".join(crop_lines)
+                print(text, flush=True)
             seen += 1
             if args.count is not None and seen >= args.count:
                 break
@@ -750,39 +855,50 @@ def _submit(args: argparse.Namespace, client: RobotClient, action: Action, **set
         text = f"valid: {action.profile} on {action.target!r} would use {', '.join(validation.resources)}"
         _emit(args, validation, text + "\n  nothing was reserved or sent to the robot")
         return OK
-    if wants_trace:
-        requested_cams = list(args.camera) if args.camera else (["all"] if (args.frames or args.contact_sheet) else [])
-        resolved_cams = resolve_cameras(client.describe(), requested_cams) if requested_cams else []
-        if (args.frames or args.contact_sheet) and not resolved_cams:
-            raise UsageError("this robot has no cameras to capture frames from; omit --frames/--contact-sheet")
-        out_dir = _abs_path(args.save) if args.save else TargetStore().home / "traces" / f"trace-{secrets.token_hex(4)}"
-        with _waiting("recorded goal", GOAL_GOES_ON):
-            recorded = record_goal(
-                client,
-                lambda: client.submit_goal(action, request_id=args.request_id, **settings),
-                out_dir=out_dir,
-                cameras=resolved_cams,
-                frames_n=args.frames,
-                timeout_s=args.timeout,
-                contact_sheet=args.contact_sheet,
+    with ExitStack() as stack:
+        auto_session = not getattr(args, "no_session", False) and settings.get("session_id") is None
+        if auto_session and not client.describe().session.held:
+            if args.wait or wants_trace:
+                stack.enter_context(client.session())
+            else:
+                client.open_session()
+        if wants_trace:
+            requested_cams = (
+                list(args.camera) if args.camera else (["all"] if (args.frames or args.contact_sheet) else [])
             )
-        goal = recorded.goal
-        document = goal.model_dump(mode="json")
-        document["trace"] = {
-            "out_dir": str(recorded.out_dir),
-            "summary": recorded.summary.model_dump(mode="json"),
-            "contact_sheet": str(recorded.contact_sheet) if recorded.contact_sheet else None,
-        }
-        trace_note = "\n" + _trace_summary_text(recorded.out_dir, recorded.summary, recorded.contact_sheet)
-        _emit(args, document, _goal_text(goal) + trace_note)
+            resolved_cams = resolve_cameras(client.describe(), requested_cams) if requested_cams else []
+            if (args.frames or args.contact_sheet) and not resolved_cams:
+                raise UsageError("this robot has no cameras to capture frames from; omit --frames/--contact-sheet")
+            out_dir = (
+                _abs_path(args.save) if args.save else TargetStore().home / "traces" / f"trace-{secrets.token_hex(4)}"
+            )
+            with _waiting("recorded goal", GOAL_GOES_ON):
+                recorded = record_goal(
+                    client,
+                    lambda: client.submit_goal(action, request_id=args.request_id, **settings),
+                    out_dir=out_dir,
+                    cameras=resolved_cams,
+                    frames_n=args.frames,
+                    timeout_s=args.timeout,
+                    contact_sheet=args.contact_sheet,
+                )
+            goal = recorded.goal
+            document = goal.model_dump(mode="json")
+            document["trace"] = {
+                "out_dir": str(recorded.out_dir),
+                "summary": recorded.summary.model_dump(mode="json"),
+                "contact_sheet": str(recorded.contact_sheet) if recorded.contact_sheet else None,
+            }
+            trace_note = "\n" + _trace_summary_text(recorded.out_dir, recorded.summary, recorded.contact_sheet)
+            _emit(args, document, _goal_text(goal) + trace_note)
+            return _goal_exit_code(goal)
+        goal = client.submit_goal(action, request_id=args.request_id, **settings)
+        if args.wait:
+            with _waiting(f"goal {goal.goal_id}", GOAL_GOES_ON):
+                goal = client.wait_goal(goal.goal_id, args.timeout)
+        hint = "" if goal.state in TERMINAL_GOAL_STATES else "\n  follow it with: homunculus goal inspect --wait"
+        _emit(args, goal, _goal_text(goal) + hint)
         return _goal_exit_code(goal)
-    goal = client.submit_goal(action, request_id=args.request_id, **settings)
-    if args.wait:
-        with _waiting(f"goal {goal.goal_id}", GOAL_GOES_ON):
-            goal = client.wait_goal(goal.goal_id, args.timeout)
-    hint = "" if goal.state in TERMINAL_GOAL_STATES else "\n  follow it with: homunculus goal inspect --wait"
-    _emit(args, goal, _goal_text(goal) + hint)
-    return _goal_exit_code(goal)
 
 
 def goal_submit(args: argparse.Namespace) -> int:
@@ -1016,33 +1132,251 @@ def ground_project(args: argparse.Namespace) -> int:
     return OK
 
 
+def _sample_depth_m(depth_bytes: bytes, pixel_uv: list[float]) -> float:
+    """Sample metric depth (metres) at pixel (u, v) from an aligned float32 .npy depth image."""
+    import io
+
+    import numpy as np
+
+    arr = np.load(io.BytesIO(depth_bytes), allow_pickle=False)
+    if arr.ndim != 2:
+        raise RobotError("backend_error", f"expected 2D depth image, got shape {tuple(arr.shape)}")
+    height, width = arr.shape
+    u = round(pixel_uv[0])
+    v = round(pixel_uv[1])
+    if not (0 <= u < width and 0 <= v < height):
+        raise UsageError(f"pixel [{pixel_uv[0]:g}, {pixel_uv[1]:g}] is outside depth image {width}x{height}")
+    val = float(arr[v, u])
+    if math.isfinite(val) and val > 0.0:
+        return val
+    # RealSense stereo depth can have single-pixel holes; fall back to median of valid 3x3 neighbors.
+    patch = arr[max(0, v - 1) : min(height, v + 2), max(0, u - 1) : min(width, u + 2)]
+    valid = patch[np.isfinite(patch) & (patch > 0.0)]
+    if valid.size == 0:
+        raise RobotError("backend_error", f"no valid depth reading at pixel [{u}, {v}]")
+    return float(np.median(valid))
+
+
 def ground_unproject(args: argparse.Namespace) -> int:
-    if (args.depth is None) == (args.plane_z is None):
-        raise UsageError("give exactly one of --depth M or --plane-z M")
+    if args.depth is not None and args.plane_z is not None:
+        raise UsageError("give at most one of --depth M or --plane-z M")
     with _robot(args) as client:
         obs = client.observe([args.camera])
-    rgb = _rgb_image(obs, args.camera)
+        rgb = _rgb_image(obs, args.camera)
+        depth_m = args.depth
+        depth_source = None
+        if depth_m is None and args.plane_z is None:
+            depth_img = next((img for img in obs.images if img.sensor == args.camera and img.kind == "depth"), None)
+            if depth_img is None:
+                raise UsageError("give exactly one of --depth M or --plane-z M (camera returned no depth image)")
+            depth_m = _sample_depth_m(client.image(depth_img.handle), args.pixel)
+            depth_source = "sensor_depth"
     point_m = unproject(
         args.pixel,
         rgb,
-        depth_m=args.depth,
+        depth_m=depth_m,
         plane_z=args.plane_z,
         transforms=obs.transforms,
         out_frame=args.in_frame,
     )
     out_frame = args.in_frame or rgb.camera_pose.frame_id  # type: ignore[union-attr]
-    document = {
+    document: dict[str, Any] = {
         "camera": args.camera,
         "calibration": rgb.calibration,
         "frame_id": out_frame,
         "position_m": point_m,
     }
+    rows = [("position_m", _flat(point_m))]
+    if depth_source is not None and depth_m is not None:
+        document["depth_m"] = depth_m
+        document["depth_source"] = depth_source
+        rows.insert(0, ("depth_m", f"{depth_m:.4f} m (sensor)"))
     text = (
         f"unprojected [{args.pixel[0]:g}, {args.pixel[1]:g}] px from {args.camera} "
-        f"({rgb.calibration}) into {out_frame}:\n" + _columns([("position_m", _flat(point_m))])
+        f"({rgb.calibration}) into {out_frame}:\n" + _columns(rows)
     )
     _emit(args, document, text)
     return OK
+
+
+def ground_clearance(args: argparse.Namespace) -> int:
+    import numpy as np
+
+    from .clearance import compute_clearance
+
+    if args.width <= 0.0:
+        raise UsageError("--width must be greater than 0")
+    if args.obstacle_height <= 0.0:
+        raise UsageError("--obstacle-height must be greater than 0")
+    with _robot(args) as client:
+        obs = client.observe([args.camera])
+        rgb = _rgb_image(obs, args.camera)
+        depth_img = next((img for img in obs.images if img.sensor == args.camera and img.kind == "depth"), None)
+        if depth_img is None:
+            raise RobotError("unsupported_sensor", f"camera {args.camera!r} returned no depth image for clearance")
+        depth_arr = np.load(io.BytesIO(client.image(depth_img.handle)), allow_pickle=False)
+    report = compute_clearance(
+        depth_arr,
+        rgb,
+        camera=args.camera,
+        transforms=obs.transforms,
+        frame_id=args.in_frame,
+        corridor_width_m=args.width,
+        obstacle_height_m=args.obstacle_height,
+    )
+    rows = [
+        ("free_ahead_m", f"{report.free_ahead_m:.3f} m (recommended step {report.recommended_step_m:.3f} m)"),
+        ("blind_zone_m", f"0 to {report.blind_zone_m:.3f} m (visible floor up to {report.visible_floor_max_m:.3f} m)"),
+        ("floor_z_m", f"{report.floor_z_m:+.3f} m in {report.frame_id}"),
+        (
+            "sides",
+            f"left {f'{report.nearest_left_m:.3f} m' if report.nearest_left_m is not None else 'clear'}, "
+            f"right {f'{report.nearest_right_m:.3f} m' if report.nearest_right_m is not None else 'clear'}",
+        ),
+        ("points", f"{report.valid_points} valid, {report.obstacle_points} corridor obstacles"),
+    ]
+    text = (
+        f"clearance from {args.camera} ({report.calibration}, width {report.corridor_width_m:g} m):\n"
+        + _columns(rows)
+    )
+    _emit(args, report, text)
+    return OK
+
+
+@dataclasses.dataclass(frozen=True)
+class _DoctorCheck:
+    name: str
+    status: Literal["OK", "WARN", "FAIL"]
+    detail: str
+    fix: str | None = None
+
+
+def doctor_cmd(args: argparse.Namespace) -> int:
+    checks: list[_DoctorCheck] = []
+    which_path = shutil.which("homunculus") or sys.argv[0]
+    checks.append(_DoctorCheck("cli", "OK", f"v{__version__} ({which_path})"))
+
+    store = TargetStore()
+    try:
+        target = store.get(args.target)
+    except ClientError as error:
+        checks.append(_DoctorCheck("target", "FAIL", error.message, error.hint))
+        return _emit_doctor(args, checks)
+    checks.append(_DoctorCheck("target", "OK", f"{target.name} -> {target.url} (robot {target.robot_id})"))
+
+    try:
+        resp = httpx.get(
+            f"{target.url}/v1",
+            headers={"Authorization": f"Bearer {target.token}"},
+            timeout=5.0,
+            trust_env=False,
+        )
+        if not resp.is_success:
+            checks.append(
+                _DoctorCheck(
+                    "service",
+                    "FAIL",
+                    f"HTTP {resp.status_code} from {target.url}/v1",
+                    "re-connect with a valid token: `homunculus connect URL --token TOKEN`",
+                )
+            )
+            return _emit_doctor(args, checks)
+        info = ServiceInfo.model_validate(resp.json())
+    except (httpx.HTTPError, ValueError) as error:
+        checks.append(
+            _DoctorCheck(
+                "service",
+                "FAIL",
+                f"unreachable at {target.url}: {error}",
+                "verify the service or SSH tunnel is running on that port",
+            )
+        )
+        return _emit_doctor(args, checks)
+
+    if info.version != __version__:
+        checks.append(
+            _DoctorCheck(
+                "service",
+                "WARN",
+                f"service v{info.version} != CLI v{__version__} (boot {info.boot_id})",
+                "upgrade CLI or restart service so versions match",
+            )
+        )
+    else:
+        checks.append(_DoctorCheck("service", "OK", f"v{info.version}, protocol {info.protocol} (boot {info.boot_id})"))
+
+    with RobotClient(target, on_change=store.save) as client:
+        try:
+            desc = client.describe()
+        except (ClientError, RobotError) as error:
+            checks.append(_DoctorCheck("robot", "FAIL", str(error), getattr(error, "hint", None)))
+            return _emit_doctor(args, checks)
+
+        sess = (
+            f"held by {desc.session.principal} ({desc.session.expires_in_s:.0f} s left)"
+            if desc.session.held
+            else "free"
+        )
+        checks.append(
+            _DoctorCheck(
+                "robot",
+                "OK",
+                f"{desc.robot_id} ({desc.backend.kind}, {desc.backend.physics}), session {sess}, "
+                f"{desc.control_loop.ticks} ticks",
+            )
+        )
+
+        try:
+            obs = client.observe()
+        except (ClientError, RobotError) as error:
+            checks.append(_DoctorCheck("measurements", "FAIL", str(error), getattr(error, "hint", None)))
+        else:
+            invalid = [rid for rid, s in obs.samples.items() if not s.valid]
+            if invalid:
+                checks.append(
+                    _DoctorCheck(
+                        "measurements",
+                        "FAIL",
+                        f"invalid samples: {', '.join(invalid)}",
+                        "check robot power, DDS/serial link, and sensor feed",
+                    )
+                )
+            else:
+                parts = []
+                fix = None
+                status: Literal["OK", "WARN", "FAIL"] = "OK"
+                for rid, sample in obs.samples.items():
+                    bits = [rid]
+                    if "fsm_id" in sample.values and sample.values["fsm_id"] is not None:
+                        bits.append(f"fsm={sample.values['fsm_id']}")
+                    if sample.values.get("mode_ready") is False:
+                        status = "WARN"
+                        fix = str(sample.values.get("ready_hint") or "robot controller is not in a motion-ready mode")
+                    if "settled" in sample.values:
+                        bits.append("settled" if sample.values["settled"] else "moving")
+                    if "age_s" in sample.values and isinstance(sample.values["age_s"], (int, float)):
+                        bits.append(f"age={sample.values['age_s'] * 1000:.0f}ms")
+                    parts.append(" ".join(bits))
+                checks.append(_DoctorCheck("measurements", status, "; ".join(parts) or "valid", fix))
+
+        cams = [s.id for s in desc.sensors if s.kind == "camera"]
+        if cams:
+            checks.append(_DoctorCheck("cameras", "OK", ", ".join(cams)))
+        else:
+            checks.append(_DoctorCheck("cameras", "WARN", "no robot cameras advertised", "verify camera driver/USB"))
+
+    return _emit_doctor(args, checks)
+
+
+def _emit_doctor(args: argparse.Namespace, checks: list[_DoctorCheck]) -> int:
+    passed = all(c.status != "FAIL" for c in checks)
+    document = {
+        "passed": passed,
+        "checks": [dataclasses.asdict(c) for c in checks],
+    }
+    rows = [(c.status, c.name, c.detail + (f"  [fix: {c.fix}]" if c.fix else "")) for c in checks]
+    _emit(args, document, _columns(rows))
+    return OK if passed else FAILED
 
 
 def check_cmd(args: argparse.Namespace) -> int:
@@ -1070,6 +1404,107 @@ def goal_base(args: argparse.Namespace) -> int:
             left_m_s=args.left or 0.0,
             yaw_rate_rad_s=args.yaw or 0.0,
             duration_s=args.duration,
+        )
+        return _submit(args, client, action)
+
+
+def goal_move(args: argparse.Namespace) -> int:
+    has_rel = args.forward is not None or args.left is not None
+    if sum(bool(x) for x in (has_rel, args.to is not None, args.to_pixel is not None)) > 1:
+        raise UsageError("give at most one of --forward/--left, --to X Y, or --to-pixel U V")
+    if not has_rel and args.to is None and args.to_pixel is None and args.turn is None:
+        raise UsageError("give a move target: --forward/--left/--turn, --to X Y, or --to-pixel U V")
+    if args.stop_short is not None and args.stop_short < 0.0:
+        raise UsageError("--stop-short must be >= 0")
+    if args.depth is not None and args.plane_z is not None:
+        raise UsageError("give at most one of --depth M or --plane-z M")
+    if (args.depth is not None or args.plane_z is not None) and args.to_pixel is None:
+        raise UsageError("--depth and --plane-z only apply with --to-pixel")
+
+    with _robot(args) as client:
+        description = client.describe()
+        binding = _binding(client, "base.planar_move/1", args.on, "goal", description=description)
+        turn_rad = math.radians(args.turn) if args.turn is not None else 0.0
+        if args.to_pixel is not None:
+            requested_cams = [c for c in args.camera if c != "all"]
+            if len(requested_cams) == 1:
+                cam_name = requested_cams[0]
+            elif len(requested_cams) > 1:
+                raise UsageError("--to-pixel takes one --camera NAME")
+            else:
+                robot_cams = [s.id for s in description.sensors if s.kind == "camera"]
+                if len(robot_cams) != 1:
+                    raise UsageError(
+                        f"--to-pixel needs --camera NAME (robot cameras: {', '.join(robot_cams) or 'none'})"
+                    )
+                cam_name = robot_cams[0]
+            # If the user passed --camera solely to pick the --to-pixel camera (not trace recording), clear it.
+            if args.frames is None and args.save is None and not args.contact_sheet:
+                args.camera = []
+            obs = client.observe([cam_name])
+            rgb = _rgb_image(obs, cam_name)
+            depth_m = args.depth
+            if depth_m is None and args.plane_z is None:
+                depth_img = next((img for img in obs.images if img.sensor == cam_name and img.kind == "depth"), None)
+                if depth_img is None:
+                    raise UsageError(
+                        "give --depth M or --plane-z M (camera returned no depth image for --to-pixel)"
+                    )
+                depth_m = _sample_depth_m(client.image(depth_img.handle), args.to_pixel)
+            point_m = unproject(
+                args.to_pixel,
+                rgb,
+                depth_m=depth_m,
+                plane_z=args.plane_z,
+                transforms=obs.transforms,
+                out_frame="base_heading",
+            )
+            forward_m, left_m = float(point_m[0]), float(point_m[1])
+        elif args.to is not None:
+            x, y = float(args.to[0]), float(args.to[1])
+            if args.frame == "base_heading":
+                forward_m, left_m = x, y
+            else:
+                obs = client.observe()
+                if obs.transforms:
+                    tf, _ = resolve_transform(obs.transforms, args.frame, "base_heading")
+                    pos, _ = compose_tf(tf.position_m, tf.orientation_xyzw, [x, y, 0.0], [0.0, 0.0, 0.0, 1.0])
+                    forward_m, left_m = float(pos[0]), float(pos[1])
+                elif args.frame == "world":
+                    sample = obs.samples.get(binding.resources[0])
+                    if sample is None or not sample.valid or "positions" not in sample.values:
+                        raise RobotError("start_condition_failed", f"no valid base pose on {binding.resources[0]!r}")
+                    pose = sample.values["positions"]
+                    dx, dy = x - float(pose["x_m"]), y - float(pose["y_m"])
+                    yaw = float(pose["yaw_rad"])
+                    c, s = math.cos(yaw), math.sin(yaw)
+                    forward_m, left_m = dx * c + dy * s, -dx * s + dy * c
+                else:
+                    raise RobotError(
+                        "unsupported_parameter",
+                        f"cannot resolve frame {args.frame!r} into 'base_heading': robot published no transforms",
+                    )
+        else:
+            forward_m = args.forward or 0.0
+            left_m = args.left or 0.0
+
+        if args.stop_short:
+            dist = math.hypot(forward_m, left_m)
+            scale = max(0.0, dist - args.stop_short) / dist if dist > 0.0 else 0.0
+            forward_m *= scale
+            left_m *= scale
+
+        action = BaseMoveGoal(
+            profile="base.planar_move/1",
+            target=binding.target,
+            frame_id="base_heading",
+            forward_m=forward_m,
+            left_m=left_m,
+            turn_rad=turn_rad,
+            speed_m_s=args.speed,
+            yaw_rate_rad_s=args.yaw_rate,
+            position_tolerance_m=args.position_tolerance,
+            yaw_tolerance_rad=math.radians(args.yaw_tolerance) if args.yaw_tolerance is not None else None,
         )
         return _submit(args, client, action)
 
@@ -2204,6 +2639,13 @@ def _parser() -> argparse.ArgumentParser:
     leaf.add_argument("--follow", action="store_true", help="keep reading observations until interrupted or --count")
     leaf.add_argument("--every", type=_seconds, default=0.2, metavar="S", help="cadence with --follow (default: 0.2)")
     leaf.add_argument("--count", type=int, metavar="N", help="stop --follow after N observations")
+    leaf.add_argument(
+        "--crop",
+        nargs=4,
+        type=int,
+        metavar=("X", "Y", "W", "H"),
+        help="also save a zoomed JPEG cropped to pixel rectangle (X, Y, W, H)",
+    )
 
     leaf = command(commands, "record", record, "Record control-rate telemetry and periodic camera frames (trace-v1).")
     leaf.add_argument("--out", required=True, metavar="DIR", help="output directory for the trace-v1 bundle")
@@ -2224,7 +2666,9 @@ def _parser() -> argparse.ArgumentParser:
     leaf.add_argument("trace_a", metavar="TRACE_A", help="baseline trace-v1 directory")
     leaf.add_argument("trace_b", metavar="TRACE_B", help="candidate trace-v1 directory")
 
-    ground = group("ground", "Query live kinematic frames and calibrated camera projection: pose, project, unproject.")
+    ground = group(
+        "ground", "Query live kinematic frames and calibrated camera projection: pose, project, unproject, clearance."
+    )
     leaf = command(ground, "pose", ground_pose, "Resolve a frame's live pose in another frame.")
     leaf.add_argument("frame", type=_identifier, metavar="FRAME", help="frame name from `homunculus describe`")
     leaf.add_argument(
@@ -2242,6 +2686,26 @@ def _parser() -> argparse.ArgumentParser:
     leaf.add_argument("--depth", type=float, metavar="M", help="depth along camera optical z axis in metres")
     leaf.add_argument("--plane-z", type=float, metavar="M", help="intersect ray with horizontal plane z=M")
     leaf.add_argument("--in", dest="in_frame", metavar="FRAME", help="output frame (default: camera pose frame)")
+    leaf = command(
+        ground,
+        "clearance",
+        ground_clearance,
+        "Estimate walkable free space ahead and lateral obstacle clearance from a depth camera.",
+    )
+    leaf.add_argument("--camera", required=True, type=_identifier, metavar="NAME", help="depth camera sensor name")
+    leaf.add_argument("--width", type=float, default=0.6, metavar="M", help="corridor width in metres (default: 0.6)")
+    leaf.add_argument(
+        "--obstacle-height",
+        type=float,
+        default=0.06,
+        metavar="M",
+        help="minimum height above floor that counts as an obstacle (default: 0.06)",
+    )
+    leaf.add_argument(
+        "--in", dest="in_frame", default="base_heading", metavar="FRAME", help="output frame (default: base_heading)"
+    )
+
+    command(commands, "doctor", doctor_cmd, "Diagnose CLI, target, service reachability, measurements, and cameras.")
 
     leaf = command(commands, "check", check_cmd, "Qualify any connected robot and optionally write a trace-v1 bundle.")
     leaf.add_argument("--out", metavar="DIR", help="optional trace-v1 directory for sim-vs-real diffing")
@@ -2279,7 +2743,7 @@ def _parser() -> argparse.ArgumentParser:
             "--yaw", type=float, metavar="RAD_S", help="turn rate in rad/s, positive to the left (default: 0)"
         )
 
-    goal = group("goal", "Finite movements: joints, gripper, grasp, hand, pose, base, submit.")
+    goal = group("goal", "Finite movements: joints, gripper, grasp, hand, pose, move, base, submit.")
     last_goal = "default: the last goal submitted to this target"
 
     def goal_options(leaf: argparse.ArgumentParser, on: bool = True) -> None:
@@ -2294,6 +2758,11 @@ def _parser() -> argparse.ArgumentParser:
         waiting(leaf)
         leaf.add_argument(
             "--dry-run", action="store_true", help="check the request without reserving or moving anything"
+        )
+        leaf.add_argument(
+            "--no-session",
+            action="store_true",
+            help="do not automatically open/close a session when the robot is free",
         )
         leaf.add_argument("--max-execution", type=float, metavar="S", help="execution-time deadline")
         leaf.add_argument("--max-wall", type=float, metavar="S", help="wall-time deadline")
@@ -2396,6 +2865,32 @@ def _parser() -> argparse.ArgumentParser:
         help="travel time in seconds; the goal then stops the base",
     )
     goal_options(leaf)
+    leaf = command(
+        goal,
+        "move",
+        goal_move,
+        "Move the base by a relative distance/turn or toward a 3D point/pixel, then stop (base.planar_move/1).",
+    )
+    leaf.add_argument("--forward", type=float, metavar="M", help="distance forward in metres (negative = backward)")
+    leaf.add_argument("--left", type=float, metavar="M", help="distance left in metres (negative = right)")
+    leaf.add_argument("--turn", type=float, metavar="DEG", help="heading turn in degrees (positive = left)")
+    leaf.add_argument("--to", nargs=2, type=float, metavar=("X", "Y"), help="target X Y point in --frame (metres)")
+    leaf.add_argument("--frame", default="base_heading", help="frame of --to X Y (default: base_heading)")
+    leaf.add_argument(
+        "--to-pixel",
+        nargs=2,
+        type=float,
+        metavar=("U", "V"),
+        help="unproject pixel (U, V) from --camera (or the robot's sole camera) into base_heading and move there",
+    )
+    leaf.add_argument("--depth", type=float, metavar="M", help="explicit depth along optical z for --to-pixel")
+    leaf.add_argument("--plane-z", type=float, metavar="M", help="intersect ray with z=M plane for --to-pixel")
+    leaf.add_argument("--stop-short", type=float, metavar="M", help="stop M metres before the target point")
+    leaf.add_argument("--speed", type=float, metavar="M_S", help="peak translation speed in m/s")
+    leaf.add_argument("--yaw-rate", type=float, metavar="RAD_S", help="peak turn rate in rad/s")
+    leaf.add_argument("--position-tolerance", type=float, metavar="M", help="tighten arrival position tolerance")
+    leaf.add_argument("--yaw-tolerance", type=float, metavar="DEG", help="tighten arrival yaw tolerance (degrees)")
+    goal_options(leaf)
     leaf = command(goal, "inspect", goal_inspect, "Show a goal's state and result (default: the last one submitted).")
     leaf.add_argument("goal_id", nargs="?", type=_identifier, metavar="GOAL_ID", help=last_goal)
     leaf.add_argument("--wait", action="store_true", help="wait until it finishes; exit 1 unless it succeeded")
@@ -2484,6 +2979,7 @@ def _parser() -> argparse.ArgumentParser:
             "cameras",
             "install",
             "check",
+            "doctor",
             "targets",
             "use",
             "connect",

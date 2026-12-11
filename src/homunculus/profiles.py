@@ -1006,14 +1006,29 @@ class VelocityJudge(MotionJudge):
         return ActivityStatus("done", {**self.measurements(), "peak_tracking_error": self._axes(self.peak)})
 
     def measurements(self) -> dict[str, Any]:
-        """Where the base went: net displacement since activation, and how long it travelled."""
-        x, y, _ = self.origin
+        """Where the base went: net displacement since activation, asked vs. achieved, and how long it travelled."""
+        x, y, yaw0 = self.origin
         _, x_now, y_now, _ = self.poses[-1]
+        dx, dy = x_now - x, y_now - y
+        c, s = math.cos(yaw0), math.sin(yaw0)
+        achieved = {
+            "forward_m": dx * c + dy * s,
+            "left_m": -dx * s + dy * c,
+            "turn_rad": self.turned,
+        }
         travelled = self.travelled_s if self.duration_s is None else min(self.travelled_s, self.duration_s)
-        return {
-            "displacement": {"frame_id": "world", "x_m": x_now - x, "y_m": y_now - y, "yaw_rad": self.turned},
+        out: dict[str, Any] = {
+            "displacement": {"frame_id": "world", "x_m": dx, "y_m": dy, "yaw_rad": self.turned},
+            "achieved": achieved,
             "travel_time_s": travelled,
         }
+        if self.duration_s is not None:
+            out["requested"] = {
+                "forward_m": self.command.forward_m_s * self.duration_s,
+                "left_m": self.command.left_m_s * self.duration_s,
+                "turn_rad": self.command.yaw_rate_rad_s * self.duration_s,
+            }
+        return out
 
     def _commanded(self) -> tuple[float, float, float]:
         return (self.command.forward_m_s, self.command.left_m_s, self.command.yaw_rate_rad_s)

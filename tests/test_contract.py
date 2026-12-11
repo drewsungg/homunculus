@@ -1203,7 +1203,11 @@ def test_a_command_the_description_does_not_offer_is_rejected(tmp_path, robot, a
 
 def test_each_description_runs_its_own_profiles_and_declares_what_may_run_together(tmp_path):
     with Harness(tmp_path / "g1.sqlite", "g1") as g1, Harness(tmp_path / "arm.sqlite", "arm") as arm:
-        assert {p.profile for p in g1.runtime.describe().profiles} == {"base.planar_velocity/1", "hand.posture/1"}
+        assert {p.profile for p in g1.runtime.describe().profiles} == {
+            "base.planar_velocity/1",
+            "base.planar_move/1",
+            "hand.posture/1",
+        }
         assert {p.profile for p in arm.runtime.describe().profiles} == {"joints.trajectory/1", "gripper.width/1"}
 
         g1.open()
