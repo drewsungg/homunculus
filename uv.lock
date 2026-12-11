@@ -1,12 +1,14 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.15"
 
 [manifest]
 members = [
     "homunculus",
+    "homunculus-isaacsim",
     "homunculus-lite6",
     "homunculus-so101",
+    "homunculus-studio",
 ]
 
 [[package]]
@@ -154,6 +156,11 @@ dev = [
 ]
 
 [[package]]
+name = "homunculus-isaacsim"
+version = "0.1.0"
+source = { editable = "packages/homunculus-isaacsim" }
+
+[[package]]
 name = "homunculus-lite6"
 version = "0.1.0"
 source = { editable = "packages/homunculus-lite6" }
@@ -168,6 +175,11 @@ requires-dist = [{ name = "xarm-python-sdk", specifier = ">=1.18" }]
 name = "homunculus-so101"
 version = "0.1.0"
 source = { editable = "packages/homunculus-so101" }
+
+[[package]]
+name = "homunculus-studio"
+version = "0.1.0"
+source = { editable = "packages/homunculus-studio" }
 
 [[package]]
 name = "httpcore"

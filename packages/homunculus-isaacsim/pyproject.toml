@@ -1,0 +1,18 @@
+[project]
+name = "homunculus-isaacsim"
+version = "0.1.0"
+description = "NVIDIA Isaac Sim backend plugin for homunculus: drives an articulation in a worker process under Isaac Sim's own Python."
+readme = "README.md"
+requires-python = ">=3.15"
+# Isaac Sim is not a dependency: it brings its own Python, older than this one, and the worker runs under that.
+dependencies = []
+
+[project.entry-points."homunculus.backends"]
+isaacsim = "homunculus_isaacsim.backend:robots"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/homunculus_isaacsim"]

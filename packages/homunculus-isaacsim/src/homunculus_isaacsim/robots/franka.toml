@@ -1,0 +1,27 @@
+description = "Franka Emika Panda from Isaac Sim's asset library, on an empty ground plane"
+# `isaac:` is the simulator's asset root (Nucleus or the cloud mirror). Anything else is a file beside this one,
+# an absolute path, or a URL.
+usd = "isaac:/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd"
+prim_path = "/World/robot"
+physics_dt = 0.005
+# The links' inertias in this asset are 10,000 times too small (2e-6 kg m^2 for a 2.4 kg link: kg cm^2 read as
+# kg m^2). Left alone, the solver cannot turn joints 1 and 3 against the asset's own drive gains: a 0.3 rad step
+# on joint 1 moves 0.01 rad in a second. Measured on Isaac Sim 6.2.0 with the 6.2 asset library.
+inertia_scale = 10000.0
+
+[arm]
+joints = ["panda_joint1", "panda_joint2", "panda_joint3", "panda_joint4", "panda_joint5", "panda_joint6", "panda_joint7"]
+home = [0.0, 0.0, 0.0, -1.57079, 0.0, 1.57079, -0.7853]
+# Ranges the stub simulator uses, and a check on what Isaac Sim reads from the USD.
+lower = [-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973]
+upper = [2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973]
+max_velocity = 1.5
+max_acceleration = 6.0
+
+[gripper]
+# Two sliding fingers. The width is the sum of their positions.
+joints = ["panda_finger_joint1", "panda_finger_joint2"]
+home = [0.04, 0.04]
+lower = [0.0, 0.0]
+upper = [0.04, 0.04]
+speed_m_s = 0.05
