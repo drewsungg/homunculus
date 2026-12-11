@@ -79,6 +79,7 @@ from .models import (
     ValidateRequest,
     Validation,
 )
+from .move import PlanarMoveJudge, move_binding_from_velocity
 from .profiles import (
     PROFILES,
     ActivityStatus,
@@ -355,6 +356,7 @@ class Runtime:
         self._lock = threading.RLock()
         self._state_changed = threading.Condition(self._lock)
         self._admission = threading.Lock()
+        self._move_velocity_limits: dict[str, BaseVelocityLimits] = {}
         self._facts = self._describe_backend()
         unregistered = sorted({binding.profile for binding in self._facts.bindings} - PROFILES.keys())
         if unregistered:
@@ -499,8 +501,38 @@ class Runtime:
 
     def _describe_backend(self) -> BackendFacts:
         facts = self._backend.describe()
+        bindings = list(facts.bindings)
+        existing_move_targets = {b.target for b in bindings if b.profile == "base.planar_move/1"}
+        self._move_velocity_limits = {}
+        for binding in list(bindings):
+            if (
+                binding.profile == "base.planar_velocity/1"
+                and "stream" in binding.modes
+                and isinstance(binding.limits, BaseVelocityLimits)
+                and binding.target not in existing_move_targets
+            ):
+                self._move_velocity_limits[binding.target] = binding.limits
+                bindings.append(move_binding_from_velocity(binding))
+                existing_move_targets.add(binding.target)
         if not self._cameras:
-            return facts
+            if len(bindings) == len(facts.bindings):
+                return facts
+            return BackendFacts(
+                info=facts.info,
+                world_id=facts.world_id,
+                mode=facts.mode,
+                clock_mode=facts.clock_mode,
+                clocks=facts.clocks,
+                frames=facts.frames,
+                sensors=facts.sensors,
+                revisions=facts.revisions,
+                resources=facts.resources,
+                bindings=bindings,
+                concurrent=facts.concurrent,
+                management=facts.management,
+                period_s=facts.period_s,
+                stop_requires_session=facts.stop_requires_session,
+            )
         attached_sensors = {s.id: s for s in self._cameras.sensor_infos()}
         sensors = [attached_sensors.pop(s.id, s) for s in facts.sensors]
         sensors.extend(attached_sensors.values())
@@ -516,7 +548,7 @@ class Runtime:
             )
             if isinstance(binding.limits, ToolPoseLimits) and cam_frames
             else binding
-            for binding in facts.bindings
+            for binding in bindings
         ]
         revisions = dict(facts.revisions)
         if self._cameras.cameras_sha is not None:
@@ -1419,7 +1451,8 @@ class Runtime:
                 limit = getattr(contract, name)
                 if deadline_request is not None and getattr(deadline_request, name) is None:
                     estimate = planned if planned is not None else getattr(contract.limits, "max_duration_s", 0.0)
-                    limit = max(limit, estimate + contract.limits.max_settle_wait_s + 5.0)
+                    settle_wait = getattr(contract.limits, "max_settle_wait_s", contract.limits.settle_time_s)
+                    limit = max(limit, estimate + settle_wait + 5.0)
                     setattr(contract, name, min(limit, self._limits.max_deadline_s))
                     limit = getattr(contract, name)
                 if planned is not None and limit <= planned + contract.limits.settle_time_s:
@@ -1608,7 +1641,12 @@ class Runtime:
             status = self._resources[rid].status
             status.condition, status.activity, status.retained = "active", goal.goal_id, None
         try:
-            self._backend.apply(goal.goal_id, command)
+            if isinstance(judge, PlanarMoveJudge) and contract.action.target in self._move_velocity_limits:
+                if judge.phase != "braking":
+                    vel_limits = self._move_velocity_limits[contract.action.target]
+                    self._backend.track(goal.goal_id, contract.action.target, judge.command, vel_limits)
+            else:
+                self._backend.apply(goal.goal_id, command)
         except Exception as error:
             log.exception("delivery of goal %s is uncertain", goal.goal_id)
             self._end_goal(record, _Ending("failed", "backend_error", str(error)), now)
@@ -1628,22 +1666,24 @@ class Runtime:
     def _evaluate_goal(self, record: _GoalRecord) -> ActivityStatus | None:
         evaluation = record.evaluation
         judge = evaluation.judge
-        if self._backend.reports_goal_samples:
-            return judge.status
         contract = record.goal.contract
+        closed_loop_move = isinstance(judge, PlanarMoveJudge) and contract.action.target in self._move_velocity_limits
+        if self._backend.reports_goal_samples and not closed_loop_move:
+            return judge.status
         rid = contract.resources[0]
         sample = self._feedback.samples[rid]
         time_s = int(sample.capture_time_ns) / 1e9
-        if time_s <= evaluation.last_sample_s:
+        if time_s <= evaluation.last_sample_s and not closed_loop_move:
             return judge.status
+        dt_s = max(0.0, time_s - evaluation.last_sample_s)
         reading = Reading(
             sample.values,
             time_s,
-            elapsed_s=time_s - evaluation.started_s,
-            dt_s=time_s - evaluation.last_sample_s,
+            elapsed_s=max(0.0, time_s - evaluation.started_s),
+            dt_s=dt_s,
             still_for_s=contract.limits.settle_time_s if self._feedback.stopped.get(rid, False) else 0.0,
         )
-        evaluation.last_sample_s = time_s
+        evaluation.last_sample_s = max(evaluation.last_sample_s, time_s)
         return PROFILES[contract.action.profile].measure(judge, reading)
 
     def _progress_goals(self, now: float) -> None:
@@ -1676,11 +1716,15 @@ class Runtime:
                     )
             elif goal.state in ("executing", "finishing"):
                 status = self._feedback.activities.get(goal.goal_id)
+                judge = record.evaluation.judge if record.evaluation is not None else None
+                closed_loop_move = (
+                    isinstance(judge, PlanarMoveJudge) and goal.contract.action.target in self._move_velocity_limits
+                )
                 if any(not self._valid(rid) for rid in goal.contract.resources):
                     self._end_goal(record, _Ending("failed", "feedback_lost", "measurements became invalid"), now)
-                elif status is None:
+                elif status is None and not closed_loop_move:
                     self._end_goal(record, _Ending("failed", "backend_error", "the backend lost this goal"), now)
-                elif status.phase == "failed":
+                elif status is not None and status.phase == "failed":
                     ending = _Ending("failed", status.error or "backend_error", status.detail, status.measurements)
                     self._end_goal(record, ending, now)
                 # The deadlines bound the goal, so they are tested before completion: a goal that is found
@@ -1699,6 +1743,54 @@ class Runtime:
                         self._end_goal(
                             record, _Ending("failed", verdict.error, verdict.detail, verdict.measurements), now
                         )
+                        continue
+                    if closed_loop_move:
+                        assert isinstance(judge, PlanarMoveJudge)
+                        if verdict is not None and verdict.phase == "done":
+                            if status is not None or goal.state != "finishing":
+                                try:
+                                    self._backend.stop(goal.contract.resources)
+                                except Exception as error:
+                                    self._end_goal(record, _Ending("failed", "backend_error", str(error)), now)
+                                    continue
+                            for resource in resources:
+                                resource.condition, resource.activity = "ready", None
+                            self._set_holding(
+                                (self._resources[rid] for rid in goal.contract.resources),
+                                kind="hold",
+                                source=goal.goal_id,
+                                profile=goal.contract.action.profile,
+                            )
+                            self._finish_goal(
+                                record,
+                                "succeeded",
+                                "completed",
+                                now,
+                                measurements=verdict.measurements,
+                                observation_id=self._issue(now).observation_id,
+                            )
+                            continue
+                        if verdict is not None and verdict.phase == "finishing":
+                            if status is not None or goal.state != "finishing":
+                                try:
+                                    self._backend.stop(goal.contract.resources)
+                                except Exception as error:
+                                    self._end_goal(record, _Ending("failed", "backend_error", str(error)), now)
+                                    continue
+                            if goal.state != "finishing":
+                                goal.state = "finishing"
+                                self._state_changed.notify_all()
+                            continue
+                        # Still executing: push the updated closed-loop velocity command on every tick.
+                        if goal.state != "executing":
+                            goal.state = "executing"
+                            self._state_changed.notify_all()
+                        try:
+                            vel_limits = self._move_velocity_limits[goal.contract.action.target]
+                            self._backend.track(goal.goal_id, goal.contract.action.target, judge.command, vel_limits)
+                        except Exception as error:
+                            self._end_goal(record, _Ending("failed", "backend_error", str(error)), now)
+                            self._dispatch_stops()
                         continue
                     controller_settled = (
                         not self._backend.reports_goal_samples

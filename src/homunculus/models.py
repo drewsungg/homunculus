@@ -255,6 +255,8 @@ class BaseVelocityLimits(Model):
     stop_speed_m_s: float
     stop_yaw_rate_rad_s: float
     settle_time_s: float
+    # How many seconds this base keeps coasting after a stop command; used by closed-loop base.planar_move/1.
+    brake_lead_s: float = Field(default=0.0, ge=0)
 
 
 class JointLimit(Model):
@@ -365,6 +367,8 @@ class BackendInfo(Model):
     physics: Literal["none", "simulated", "real"]
     notice: str
     versions: dict[str, str] = {}
+    # Factual capability limits or caveats shown in `describe` (e.g. fixed camera, unavailable limbs).
+    notes: list[str] = Field(default_factory=list)
 
 
 class ClockInfo(Model):

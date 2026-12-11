@@ -27,3 +27,12 @@ subdirectory = "packages/homunculus-studio"
 aliases = ["oracle-studio"]
 commands = ["studio"]
 description = "Interactive 3D point-space Oracle Studio (Three.js viewport, checkpoint DAG, pure homunculus CLI export)"
+
+[bodies.g1-edu]
+ref = "g1-real"
+package = "homunculus-g1-real"
+subdirectory = "packages/homunculus-g1-real"
+aliases = ["g1", "g1-real", "unitree", "unitree-g1-edu", "unitree-g1-real"]
+backends = ["g1_real"]
+rigs = ["g1-edu"]
+description = "Unitree G1 EDU humanoid: walking, rt/arm_sdk arms, Dex3-1 hands, D435i RGB-D head camera"
